@@ -169,7 +169,10 @@ pub fn build_mpv_args(
 
     match kind {
         MediaKind::Video => {
-            args.push("--profile=sw-fast".to_owned());
+            // The fast profile aliases badly when tct scales down to a few dozen pixels.
+            if mode != VideoMode::Tct {
+                args.push("--profile=sw-fast".to_owned());
+            }
             args.push(format!("--ytdl-format={YTDL_FORMAT_480P}"));
         }
         MediaKind::Image => {
@@ -393,7 +396,6 @@ mod tests {
                 "--vo=tct",
                 "--really-quiet",
                 "--vo-tct-256=yes",
-                "--profile=sw-fast",
                 &format!("--ytdl-format={YTDL_FORMAT_480P}"),
                 "--",
                 "https://www.youtube.com/watch?v=abc123",
