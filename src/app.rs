@@ -1,23 +1,39 @@
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use url::Url;
 
-use crate::engine::{Engine, Page};
+use crate::engine::{
+    Block, Engine, FieldKind, Form, FormMethod, Page, Span, build_form_request,
+};
 use crate::layout::{PageLayout, Target, TargetKind, layout_page};
 use crate::media::{MediaError, MediaKind};
 use crate::net;
 use crate::sanitize::sanitize_inline;
+use crate::storage::{self, BOOKMARKS_PAGE_URL, Bookmark, StorageError};
 use crate::youtube;
 
 const MAX_HISTORY: usize = 50;
 const MAX_LINK_NUMBER_DIGITS: usize = 6;
+const HELP_PAGE_URL: &str = "termweb://help";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     EditingAddress,
+    EditingField,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldEdit {
+    pub form: usize,
+    pub field: usize,
+    pub label: String,
+    pub value: String,
+    pub cursor: usize,
+    pub is_password: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +42,19 @@ pub struct PendingPlay {
     pub kind: MediaKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSummary {
+    pub title: String,
+    pub active: bool,
+    pub loading: bool,
+    pub js_mode: bool,
+}
+
 struct LoadResult {
+    tab_id: u64,
     request_id: u64,
+    replace_current: bool,
+    from_post: bool,
     result: Result<Page, String>,
 }
 
@@ -36,6 +63,7 @@ struct HistoryEntry {
     page: Page,
     scroll: usize,
     selected_target: Option<usize>,
+    from_post: bool,
 }
 
 struct CachedLayout {
@@ -44,82 +72,149 @@ struct CachedLayout {
     layout: PageLayout,
 }
 
-pub struct App {
-    static_engine: Arc<dyn Engine>,
-    js_engine: Arc<dyn Engine>,
-    tx: mpsc::Sender<LoadResult>,
-    rx: mpsc::Receiver<LoadResult>,
-    next_request_id: u64,
+struct Tab {
+    id: u64,
     active_request_id: Option<u64>,
-
     history: Vec<HistoryEntry>,
     history_index: Option<usize>,
     page_id: u64,
     cached_layout: Option<CachedLayout>,
-
-    pub mode: Mode,
-    pub js_mode: bool,
-    pub address_bar: String,
-    pub address_input: String,
-    pub scroll: usize,
-    pub viewport_height: usize,
-    pub total_lines: usize,
-    pub selected_target: Option<usize>,
-    pub link_number_buf: String,
-    pub loading: bool,
-    pub status_message: String,
-    pub should_quit: bool,
-    pending_play: Option<PendingPlay>,
+    js_mode: bool,
+    address_bar: String,
+    scroll: usize,
+    total_lines: usize,
+    selected_target: Option<usize>,
+    loading: bool,
 }
 
-impl App {
-    #[cfg(test)]
-    pub fn new(engine: Arc<dyn Engine>) -> Self {
-        Self::with_engines(Arc::clone(&engine), engine, false)
-    }
-
-    pub fn with_engines(
-        static_engine: Arc<dyn Engine>,
-        js_engine: Arc<dyn Engine>,
-        js_mode: bool,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel();
+impl Tab {
+    fn new(id: u64, js_mode: bool) -> Self {
         Self {
-            static_engine,
-            js_engine,
-            tx,
-            rx,
-            next_request_id: 0,
+            id,
             active_request_id: None,
             history: Vec::new(),
             history_index: None,
             page_id: 0,
             cached_layout: None,
-            mode: Mode::Normal,
             js_mode,
             address_bar: String::new(),
-            address_input: String::new(),
             scroll: 0,
-            viewport_height: 1,
             total_lines: 0,
             selected_target: None,
-            link_number_buf: String::new(),
             loading: false,
-            status_message: "Gotowy. Wciśnij 'g' lub '/', aby wpisać adres, zapytanie lub :yt <fraza>."
-                .to_string(),
-            should_quit: false,
-            pending_play: None,
         }
     }
 
-    pub fn current_page(&self) -> Option<&Page> {
+    fn current_page(&self) -> Option<&Page> {
         self.history_index
             .and_then(|idx| self.history.get(idx))
             .map(|entry| &entry.page)
     }
 
-    /// Computes or returns the cached layout for the current `(page_id, width)` pair.
-    pub fn ensure_layout(&mut self, width: usize) -> Option<&PageLayout> {
+    fn current_page_mut(&mut self) -> Option<&mut Page> {
+        self.history_index
+            .and_then(|idx| self.history.get_mut(idx))
+            .map(|entry| &mut entry.page)
+    }
+
+    fn current_is_from_post(&self) -> bool {
+        self.history_index
+            .and_then(|idx| self.history.get(idx))
+            .is_some_and(|entry| entry.from_post)
+    }
+
+    fn invalidate_layout(&mut self) {
+        self.page_id = self.page_id.wrapping_add(1);
+        self.cached_layout = None;
+    }
+
+    fn sync_address_bar_to_current_page(&mut self) {
+        self.address_bar = self
+            .current_page()
+            .map(|p| sanitize_inline(p.url.as_str()))
+            .unwrap_or_default();
+    }
+
+    fn save_current_position(&mut self) {
+        if let Some(idx) = self.history_index
+            && let Some(entry) = self.history.get_mut(idx)
+        {
+            entry.scroll = self.scroll;
+            entry.selected_target = self.selected_target;
+        }
+    }
+
+    fn push_history_page(&mut self, page: Page) -> String {
+        self.push_history_page_with_post(page, false)
+    }
+
+    fn push_history_page_with_post(&mut self, page: Page, from_post: bool) -> String {
+        if let Some(idx) = self.history_index {
+            if let Some(current) = self.history.get_mut(idx) {
+                current.scroll = self.scroll;
+                current.selected_target = self.selected_target;
+            }
+            self.history.truncate(idx + 1);
+        }
+
+        let display_url = sanitize_inline(page.url.as_str());
+        let display_title = sanitize_inline(&page.title);
+
+        self.history.push(HistoryEntry {
+            page,
+            scroll: 0,
+            selected_target: None,
+            from_post,
+        });
+
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+        }
+
+        self.history_index = Some(self.history.len() - 1);
+        self.invalidate_layout();
+        self.scroll = 0;
+        self.selected_target = None;
+        self.address_bar = display_url;
+        display_title
+    }
+
+    fn replace_current_page(&mut self, page: Page) -> String {
+        let Some(idx) = self.history_index else {
+            return self.push_history_page(page);
+        };
+        let display_url = sanitize_inline(page.url.as_str());
+        let display_title = sanitize_inline(&page.title);
+
+        if let Some(entry) = self.history.get_mut(idx) {
+            entry.page = page;
+            entry.scroll = 0;
+            entry.selected_target = None;
+        }
+        self.invalidate_layout();
+        self.scroll = 0;
+        self.selected_target = None;
+        self.address_bar = display_url;
+        display_title
+    }
+
+    fn restore_current_entry(&mut self) -> Option<(String, bool)> {
+        let idx = self.history_index?;
+        let entry = self.history.get(idx)?;
+        let title = sanitize_inline(&entry.page.title);
+        let from_post = entry.from_post;
+        let scroll = entry.scroll;
+        let selected_target = entry.selected_target;
+        let address_bar = sanitize_inline(entry.page.url.as_str());
+
+        self.invalidate_layout();
+        self.scroll = scroll;
+        self.selected_target = selected_target;
+        self.address_bar = address_bar;
+        Some((title, from_post))
+    }
+
+    fn ensure_layout(&mut self, width: usize) -> Option<&PageLayout> {
         let effective_width = width.max(1);
         let page_id = self.page_id;
         let current_page = self.current_page()?;
@@ -140,6 +235,149 @@ impl App {
 
         self.cached_layout.as_ref().map(|c| &c.layout)
     }
+}
+
+pub struct App {
+    static_engine: Arc<dyn Engine>,
+    js_engine: Arc<dyn Engine>,
+    tx: mpsc::Sender<LoadResult>,
+    rx: mpsc::Receiver<LoadResult>,
+    next_request_id: u64,
+    next_tab_id: u64,
+    default_js_mode: bool,
+
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    bookmarks_path: Option<PathBuf>,
+
+    pub mode: Mode,
+    pub address_input: String,
+    pub address_cursor: usize,
+    pub field_edit: Option<FieldEdit>,
+    pub viewport_height: usize,
+    pub link_number_buf: String,
+    pub status_message: String,
+    pub should_quit: bool,
+    pending_play: Option<PendingPlay>,
+    cookie_warning: Option<String>,
+}
+
+impl App {
+    #[cfg(test)]
+    pub fn new(engine: Arc<dyn Engine>) -> Self {
+        Self::with_engines(Arc::clone(&engine), engine, false, None)
+    }
+
+    pub fn with_engines(
+        static_engine: Arc<dyn Engine>,
+        js_engine: Arc<dyn Engine>,
+        js_mode: bool,
+        bookmarks_path: Option<PathBuf>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            static_engine,
+            js_engine,
+            tx,
+            rx,
+            next_request_id: 0,
+            next_tab_id: 2,
+            default_js_mode: js_mode,
+            tabs: vec![Tab::new(1, js_mode)],
+            active_tab: 0,
+            bookmarks_path,
+            mode: Mode::Normal,
+            address_input: String::new(),
+            address_cursor: 0,
+            field_edit: None,
+            viewport_height: 1,
+            link_number_buf: String::new(),
+            status_message:
+                "Gotowy. Wciśnij 'g' lub '/', aby wpisać adres, zapytanie lub :yt <fraza>."
+                    .to_string(),
+            should_quit: false,
+            pending_play: None,
+            cookie_warning: None,
+        }
+    }
+
+    pub fn set_cookie_warning(&mut self, msg: String) {
+        self.status_message = msg.clone();
+        self.cookie_warning = Some(msg);
+    }
+
+    #[cfg(test)]
+    pub fn with_bookmarks_path(mut self, path: PathBuf) -> Self {
+        self.bookmarks_path = Some(path);
+        self
+    }
+
+    fn tab(&self) -> &Tab {
+        &self.tabs[self.active_tab]
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn tab_summaries(&self) -> Vec<TabSummary> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let title = tab
+                    .current_page()
+                    .map(|p| sanitize_inline(&p.title))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Nowa karta".to_owned());
+                TabSummary {
+                    title,
+                    active: idx == self.active_tab,
+                    loading: tab.loading,
+                    js_mode: tab.js_mode,
+                }
+            })
+            .collect()
+    }
+
+    pub fn current_page(&self) -> Option<&Page> {
+        self.tab().current_page()
+    }
+
+    pub fn js_mode(&self) -> bool {
+        self.tab().js_mode
+    }
+
+    pub fn address_bar(&self) -> &str {
+        &self.tab().address_bar
+    }
+
+    pub fn loading(&self) -> bool {
+        self.tab().loading
+    }
+
+    pub fn scroll(&self) -> usize {
+        self.tab().scroll
+    }
+
+    pub fn selected_target(&self) -> Option<usize> {
+        self.tab().selected_target
+    }
+
+    pub fn set_layout_metrics(&mut self, total_lines: usize, scroll: usize) {
+        let tab = self.tab_mut();
+        tab.total_lines = total_lines;
+        tab.scroll = scroll;
+    }
+
+    /// Computes or returns the cached layout for the active tab's `(page_id, width)` pair.
+    pub fn ensure_layout(&mut self, width: usize) -> Option<&PageLayout> {
+        self.tab_mut().ensure_layout(width)
+    }
 
     pub fn open_url(&mut self, url: Url) {
         if youtube::is_youtube_video_url(&url) {
@@ -150,17 +388,26 @@ impl App {
     }
 
     pub fn start_load(&mut self, url: Url) {
+        self.start_load_inner(url, false);
+    }
+
+    fn start_load_inner(&mut self, url: Url, replace_current: bool) {
         self.next_request_id += 1;
         let request_id = self.next_request_id;
-        self.active_request_id = Some(request_id);
-        self.loading = true;
-        self.link_number_buf.clear();
-
         let display_url = sanitize_inline(url.as_str());
-        self.address_bar = display_url.clone();
+
+        let (tab_id, use_js) = {
+            let tab = self.tab_mut();
+            tab.active_request_id = Some(request_id);
+            tab.loading = true;
+            tab.address_bar = display_url.clone();
+            (tab.id, tab.js_mode)
+        };
+
+        self.link_number_buf.clear();
         self.status_message = format!("Ładowanie: {display_url}");
 
-        let engine = if self.js_mode {
+        let engine = if use_js {
             Arc::clone(&self.js_engine)
         } else {
             Arc::clone(&self.static_engine)
@@ -168,16 +415,41 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = engine.load(&url).map_err(|err| err.to_string());
-            let _ = tx.send(LoadResult { request_id, result });
+            let _ = tx.send(LoadResult {
+                tab_id,
+                request_id,
+                replace_current,
+                from_post: false,
+                result,
+            });
         });
     }
 
     pub fn toggle_js_mode(&mut self) {
-        self.js_mode = !self.js_mode;
-        if let Some(url) = self.current_page().map(|p| p.url.clone()) {
-            self.start_load(url);
+        let (reload_url, was_post) = {
+            let tab = self.tab_mut();
+            tab.js_mode = !tab.js_mode;
+            let from_post = tab.current_is_from_post();
+            let url = if from_post {
+                None
+            } else {
+                tab.current_page()
+                    .filter(|p| matches!(p.url.scheme(), "http" | "https"))
+                    .map(|p| p.url.clone())
+            };
+            (url, from_post)
+        };
+
+        if let Some(url) = reload_url {
+            self.start_load_inner(url, true);
+        } else if was_post {
+            self.status_message = if self.js_mode() {
+                "Przełączono silnik na Firefox (JS). Wynik POST nie jest ponawiany.".to_string()
+            } else {
+                "Przełączono silnik na statyczny HTML. Wynik POST nie jest ponawiany.".to_string()
+            };
         } else {
-            self.status_message = if self.js_mode {
+            self.status_message = if self.js_mode() {
                 "Przełączono silnik na Firefox (JS).".to_string()
             } else {
                 "Przełączono silnik na statyczny HTML.".to_string()
@@ -194,12 +466,17 @@ impl App {
 
         self.next_request_id += 1;
         let request_id = self.next_request_id;
-        self.active_request_id = Some(request_id);
-        self.loading = true;
-        self.link_number_buf.clear();
-
         let clean_query = sanitize_inline(&trimmed);
-        self.address_bar = format!(":yt {clean_query}");
+
+        let tab_id = {
+            let tab = self.tab_mut();
+            tab.active_request_id = Some(request_id);
+            tab.loading = true;
+            tab.address_bar = format!(":yt {clean_query}");
+            tab.id
+        };
+
+        self.link_number_buf.clear();
         self.status_message = format!("Szukanie na YouTube: {clean_query}");
 
         let tx = self.tx.clone();
@@ -207,8 +484,204 @@ impl App {
             let result = youtube::search(&trimmed)
                 .map(|videos| youtube::build_results_page(&trimmed, &videos))
                 .map_err(|err| err.to_string());
-            let _ = tx.send(LoadResult { request_id, result });
+            let _ = tx.send(LoadResult {
+                tab_id,
+                request_id,
+                replace_current: false,
+                from_post: false,
+                result,
+            });
         });
+    }
+
+    pub fn new_tab(&mut self) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.tabs.push(Tab::new(id, self.default_js_mode));
+        self.active_tab = self.tabs.len() - 1;
+        self.link_number_buf.clear();
+        self.status_message = format!("Nowa karta ({}/{})", self.active_tab + 1, self.tabs.len());
+    }
+
+    pub fn close_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            self.status_message = "Nie można zamknąć ostatniej karty.".to_string();
+            return;
+        }
+        self.tabs.remove(self.active_tab);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.link_number_buf.clear();
+        self.status_message = format!("Zamknięto kartę ({}/{})", self.active_tab + 1, self.tabs.len());
+    }
+
+    pub fn prev_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.active_tab = if self.active_tab == 0 {
+            self.tabs.len() - 1
+        } else {
+            self.active_tab - 1
+        };
+        self.link_number_buf.clear();
+        self.status_message = format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
+    }
+
+    pub fn next_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.active_tab = (self.active_tab + 1) % self.tabs.len();
+        self.link_number_buf.clear();
+        self.status_message = format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
+    }
+
+    pub fn add_bookmark(&mut self) {
+        let Some(page) = self.current_page().cloned() else {
+            self.status_message = "Brak otwartej strony do dodania do zakładek.".to_string();
+            return;
+        };
+        if !matches!(page.url.scheme(), "http" | "https") {
+            self.status_message = "Tej strony nie można dodać do zakładek.".to_string();
+            return;
+        }
+        let Some(path) = self.bookmarks_path.clone() else {
+            self.status_message = format!("Błąd zakładek: {}", StorageError::NoDataDir);
+            return;
+        };
+
+        let mut bookmarks = match storage::load_bookmarks(&path) {
+            Ok(list) => list,
+            Err(err) => {
+                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+                return;
+            }
+        };
+
+        if bookmarks.iter().any(|b| b.url == page.url) {
+            self.status_message = "Strona jest już w zakładkach.".to_string();
+            return;
+        }
+
+        let title = sanitize_inline(&page.title).trim().to_owned();
+        let clean_title = if title.is_empty() {
+            sanitize_inline(page.url.as_str())
+        } else {
+            title
+        };
+        bookmarks.push(Bookmark {
+            title: clean_title.clone(),
+            url: page.url,
+        });
+
+        match storage::save_bookmarks(&path, &bookmarks) {
+            Ok(()) => {
+                self.status_message = format!("Dodano do zakładek: {clean_title}");
+            }
+            Err(err) => {
+                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+            }
+        }
+    }
+
+    pub fn open_bookmarks(&mut self) {
+        let Some(path) = self.bookmarks_path.clone() else {
+            self.status_message = format!("Błąd zakładek: {}", StorageError::NoDataDir);
+            return;
+        };
+
+        let bookmarks = match storage::load_bookmarks(&path) {
+            Ok(list) => list,
+            Err(err) => {
+                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+                return;
+            }
+        };
+
+        let page = storage::build_bookmarks_page(&bookmarks);
+        let already_on_bookmarks = self
+            .current_page()
+            .is_some_and(|p| p.url.as_str() == BOOKMARKS_PAGE_URL);
+
+        {
+            let tab = self.tab_mut();
+            tab.active_request_id = None;
+            tab.loading = false;
+            if already_on_bookmarks {
+                tab.replace_current_page(page);
+            } else {
+                tab.push_history_page(page);
+            }
+        }
+        self.link_number_buf.clear();
+        self.status_message = format!("Zakładki ({})", bookmarks.len());
+    }
+
+    fn delete_selected_bookmark(&mut self) {
+        let is_bookmarks_page = self
+            .current_page()
+            .is_some_and(|p| p.url.as_str() == BOOKMARKS_PAGE_URL);
+        if !is_bookmarks_page {
+            return;
+        }
+
+        let target = if !self.link_number_buf.is_empty() {
+            let raw = std::mem::take(&mut self.link_number_buf);
+            let Ok(number) = raw.parse::<usize>() else {
+                self.status_message = format!("Nieprawidłowy numer zakładki: {raw}");
+                return;
+            };
+            self.tab()
+                .cached_layout
+                .as_ref()
+                .and_then(|c| c.layout.targets.iter().find(|t| t.number == number))
+                .cloned()
+        } else if let Some(idx) = self.tab().selected_target {
+            self.tab()
+                .cached_layout
+                .as_ref()
+                .and_then(|c| c.layout.targets.get(idx))
+                .cloned()
+        } else {
+            None
+        };
+
+        let Some(target) = target else {
+            self.status_message =
+                "Zaznacz zakładkę (Tab lub wpisz numer) i wciśnij 'd', aby ją usunąć.".to_string();
+            return;
+        };
+
+        let Some(path) = self.bookmarks_path.clone() else {
+            self.status_message = format!("Błąd zakładek: {}", StorageError::NoDataDir);
+            return;
+        };
+
+        let mut bookmarks = match storage::load_bookmarks(&path) {
+            Ok(list) => list,
+            Err(err) => {
+                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+                return;
+            }
+        };
+
+        let Some(pos) = bookmarks.iter().position(|b| b.url == target.url) else {
+            self.status_message = "Nie znaleziono tej zakładki w pliku.".to_string();
+            return;
+        };
+        let removed = bookmarks.remove(pos);
+
+        if let Err(err) = storage::save_bookmarks(&path, &bookmarks) {
+            self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+            return;
+        }
+
+        let refreshed = storage::build_bookmarks_page(&bookmarks);
+        self.tab_mut().replace_current_page(refreshed);
+        self.link_number_buf.clear();
+        self.status_message = format!("Usunięto zakładkę: {}", sanitize_inline(&removed.title));
     }
 
     fn request_play(&mut self, url: Url, kind: MediaKind) {
@@ -236,127 +709,336 @@ impl App {
         }
     }
 
-    /// Single entry point for opening any selectable target (link or image).
+    /// Single entry point for opening any selectable target (link, image, or form field).
     pub fn open_target(&mut self, target: &Target) {
         match target.kind {
             TargetKind::Image => self.request_play(target.url.clone(), MediaKind::Image),
             TargetKind::Link => self.open_url(target.url.clone()),
+            TargetKind::Field { form, field } => self.activate_field(form, field),
         }
+    }
+
+    fn activate_field(&mut self, form_idx: usize, field_idx: usize) {
+        enum Action {
+            Edit(FieldEdit),
+            Toggled(bool),
+            RadioSelected,
+            SelectCycled(String),
+            Submit,
+            FileUnsupported,
+            Disabled,
+            EmptySelect,
+            Missing,
+        }
+
+        let action = {
+            let Some(page) = self.tab_mut().current_page_mut() else {
+                return;
+            };
+            let Some(form) = page.forms.get_mut(form_idx) else {
+                return;
+            };
+            let Some(field) = form.fields.get(field_idx) else {
+                return;
+            };
+
+            if field.disabled {
+                Action::Disabled
+            } else {
+                match &field.kind {
+                    FieldKind::Text | FieldKind::Password | FieldKind::TextArea => {
+                        let is_password = matches!(field.kind, FieldKind::Password);
+                        Action::Edit(FieldEdit {
+                            form: form_idx,
+                            field: field_idx,
+                            label: sanitize_inline(&field.label),
+                            value: field.value.clone(),
+                            cursor: field.value.chars().count(),
+                            is_password,
+                        })
+                    }
+                    FieldKind::Checkbox { .. } => {
+                        if let FieldKind::Checkbox { checked } = &mut form.fields[field_idx].kind {
+                            *checked = !*checked;
+                            Action::Toggled(*checked)
+                        } else {
+                            Action::Missing
+                        }
+                    }
+                    FieldKind::Radio { .. } => {
+                        let radio_name = form.fields[field_idx].name.clone();
+                        for (idx, f) in form.fields.iter_mut().enumerate() {
+                            if let FieldKind::Radio { checked } = &mut f.kind {
+                                if idx == field_idx {
+                                    *checked = true;
+                                } else if !radio_name.is_empty() && f.name == radio_name {
+                                    *checked = false;
+                                }
+                            }
+                        }
+                        Action::RadioSelected
+                    }
+                    FieldKind::Select { options } => {
+                        if options.is_empty() {
+                            Action::EmptySelect
+                        } else {
+                            let cur = options
+                                .iter()
+                                .position(|o| o.value == field.value)
+                                .unwrap_or(options.len().saturating_sub(1));
+                            let next = (cur + 1) % options.len();
+                            let next_val = options[next].value.clone();
+                            let next_label = sanitize_inline(&options[next].label);
+                            form.fields[field_idx].value = next_val;
+                            Action::SelectCycled(next_label)
+                        }
+                    }
+                    FieldKind::Submit => Action::Submit,
+                    FieldKind::File => Action::FileUnsupported,
+                    FieldKind::Hidden => Action::Missing,
+                }
+            }
+        };
+
+        match action {
+            Action::Edit(edit) => {
+                let is_pw = edit.is_password;
+                self.field_edit = Some(edit);
+                self.mode = Mode::EditingField;
+                self.link_number_buf.clear();
+                self.status_message = if is_pw {
+                    "Edycja hasła: Enter zatwierdza, Esc anuluje.".to_string()
+                } else {
+                    "Edycja pola: Enter zatwierdza, Esc anuluje.".to_string()
+                };
+            }
+            Action::Toggled(checked) => {
+                self.tab_mut().invalidate_layout();
+                self.status_message = if checked {
+                    "Zaznaczono pole.".to_string()
+                } else {
+                    "Odznaczono pole.".to_string()
+                };
+            }
+            Action::RadioSelected => {
+                self.tab_mut().invalidate_layout();
+                self.status_message = "Wybrano opcję.".to_string();
+            }
+            Action::SelectCycled(label) => {
+                self.tab_mut().invalidate_layout();
+                self.status_message = format!("Wybrano: {label}");
+            }
+            Action::Submit => self.submit_form(form_idx, Some(field_idx)),
+            Action::FileUnsupported => {
+                self.status_message =
+                    "Wysyłanie plików w formularzach nie jest obsługiwane.".to_string();
+            }
+            Action::Disabled => {
+                self.status_message = "To pole jest nieaktywne.".to_string();
+            }
+            Action::EmptySelect => {
+                self.status_message = "Brak opcji do wyboru.".to_string();
+            }
+            Action::Missing => {}
+        }
+    }
+
+    fn submit_form(&mut self, form_idx: usize, submit_field: Option<usize>) {
+        let built = {
+            let Some(page) = self.tab().current_page() else {
+                return;
+            };
+            let Some(form) = page.forms.get(form_idx) else {
+                return;
+            };
+            let action_display = sanitize_inline(form.action.as_str());
+            build_form_request(form, submit_field, &page.url).map(|req| (req, action_display))
+        };
+
+        let (request, action_display) = match built {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.status_message = format!("Błąd: {}", sanitize_inline(&err.to_string()));
+                return;
+            }
+        };
+
+        // Clear password fields from the stored page immediately after building the request
+        // so plaintext passwords never remain in history.
+        if let Some(page) = self.tab_mut().current_page_mut()
+            && let Some(form) = page.forms.get_mut(form_idx)
+        {
+            let mut cleared = false;
+            for field in &mut form.fields {
+                if matches!(field.kind, FieldKind::Password) && !field.value.is_empty() {
+                    field.value.clear();
+                    cleared = true;
+                }
+            }
+            if cleared {
+                self.tab_mut().invalidate_layout();
+            }
+        }
+
+        self.next_request_id += 1;
+        let request_id = self.next_request_id;
+        // Never expose a GET query string containing a password in address_bar or status.
+        let display_url = if request.has_password {
+            action_display
+        } else {
+            sanitize_inline(request.url.as_str())
+        };
+
+        let (tab_id, use_js) = {
+            let tab = self.tab_mut();
+            tab.active_request_id = Some(request_id);
+            tab.loading = true;
+            tab.address_bar = display_url.clone();
+            (tab.id, tab.js_mode)
+        };
+
+        self.link_number_buf.clear();
+        self.status_message = format!("Wysyłanie formularza: {display_url}");
+
+        let engine = if use_js {
+            Arc::clone(&self.js_engine)
+        } else {
+            Arc::clone(&self.static_engine)
+        };
+        let tx = self.tx.clone();
+        let is_post = request.method == FormMethod::Post;
+        thread::spawn(move || {
+            let result = engine.submit(&request).map_err(|err| err.to_string());
+            let _ = tx.send(LoadResult {
+                tab_id,
+                request_id,
+                replace_current: false,
+                from_post: is_post,
+                result,
+            });
+        });
+    }
+
+    pub fn open_help(&mut self) {
+        let page = build_help_page();
+        let already_on_help = self
+            .current_page()
+            .is_some_and(|p| p.url.as_str() == HELP_PAGE_URL);
+        {
+            let tab = self.tab_mut();
+            tab.active_request_id = None;
+            tab.loading = false;
+            if already_on_help {
+                tab.replace_current_page(page);
+            } else {
+                tab.push_history_page(page);
+            }
+        }
+        self.link_number_buf.clear();
+        self.status_message = "Pomoc (wciśnij 'h' lub Backspace, aby wrócić).".to_string();
     }
 
     pub fn poll_loads(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
-            // Ignore late responses from superseded requests.
-            if self.active_request_id != Some(msg.request_id) {
+            let Some(tab_idx) = self.tabs.iter().position(|t| t.id == msg.tab_id) else {
+                // Tab was closed while the request was in flight.
+                continue;
+            };
+
+            if self.tabs[tab_idx].active_request_id != Some(msg.request_id) {
                 continue;
             }
 
-            self.loading = false;
+            let is_active = tab_idx == self.active_tab;
+            self.tabs[tab_idx].loading = false;
+
             match msg.result {
                 Ok(page) => {
-                    self.push_history_page(page);
+                    let display_title = if msg.replace_current {
+                        self.tabs[tab_idx].replace_current_page(page)
+                    } else {
+                        self.tabs[tab_idx].push_history_page_with_post(page, msg.from_post)
+                    };
+                    if is_active {
+                        self.link_number_buf.clear();
+                        if let Some(warn) = self.cookie_warning.take() {
+                            self.status_message = warn;
+                        } else {
+                            self.status_message = format!("Załadowano: {display_title}");
+                        }
+                    } else {
+                        self.status_message =
+                            format!("Karta {}: załadowano {display_title}", tab_idx + 1);
+                    }
                 }
                 Err(err) => {
-                    self.status_message = format!("Błąd: {}", sanitize_inline(&err));
+                    self.tabs[tab_idx].sync_address_bar_to_current_page();
+                    let clean_err = sanitize_inline(&err);
+                    if is_active {
+                        self.status_message = format!("Błąd: {clean_err}");
+                    } else {
+                        self.status_message = format!("Karta {} błąd: {clean_err}", tab_idx + 1);
+                    }
                 }
             }
         }
-    }
-
-    fn push_history_page(&mut self, page: Page) {
-        if let Some(idx) = self.history_index {
-            if let Some(current) = self.history.get_mut(idx) {
-                current.scroll = self.scroll;
-                current.selected_target = self.selected_target;
-            }
-            self.history.truncate(idx + 1);
-        }
-
-        let display_url = sanitize_inline(page.url.as_str());
-        let display_title = sanitize_inline(&page.title);
-
-        self.history.push(HistoryEntry {
-            page,
-            scroll: 0,
-            selected_target: None,
-        });
-
-        if self.history.len() > MAX_HISTORY {
-            self.history.remove(0);
-        }
-
-        self.history_index = Some(self.history.len() - 1);
-        self.page_id = self.page_id.wrapping_add(1);
-        self.cached_layout = None;
-        self.scroll = 0;
-        self.selected_target = None;
-        self.link_number_buf.clear();
-        self.address_bar = display_url;
-        self.status_message = format!("Załadowano: {display_title}");
     }
 
     pub fn go_back(&mut self) {
-        let Some(idx) = self.history_index else {
-            self.status_message = "Brak wcześniejszej strony w historii.".to_string();
-            return;
-        };
-        if idx == 0 {
+        let can_back = self.tab().history_index.is_some_and(|idx| idx > 0);
+        if !can_back {
             self.status_message = "Brak wcześniejszej strony w historii.".to_string();
             return;
         }
 
-        self.save_current_position();
-        self.active_request_id = None;
-        self.loading = false;
-        self.history_index = Some(idx - 1);
-        self.restore_current_entry();
+        let restored = {
+            let tab = self.tab_mut();
+            tab.save_current_position();
+            tab.active_request_id = None;
+            tab.loading = false;
+            tab.history_index = tab.history_index.map(|i| i - 1);
+            tab.restore_current_entry()
+        };
+        self.link_number_buf.clear();
+        if let Some((title, from_post)) = restored {
+            self.status_message = if from_post {
+                format!("Historia (wynik POST, nie wysłano ponownie): {title}")
+            } else {
+                format!("Historia: {title}")
+            };
+        }
     }
 
     pub fn go_forward(&mut self) {
-        let Some(idx) = self.history_index else {
-            self.status_message = "Brak kolejnej strony w historii.".to_string();
-            return;
-        };
-        if idx + 1 >= self.history.len() {
+        let can_forward = self
+            .tab()
+            .history_index
+            .is_some_and(|idx| idx + 1 < self.tab().history.len());
+        if !can_forward {
             self.status_message = "Brak kolejnej strony w historii.".to_string();
             return;
         }
 
-        self.save_current_position();
-        self.active_request_id = None;
-        self.loading = false;
-        self.history_index = Some(idx + 1);
-        self.restore_current_entry();
-    }
-
-    fn save_current_position(&mut self) {
-        if let Some(idx) = self.history_index
-            && let Some(entry) = self.history.get_mut(idx)
-        {
-            entry.scroll = self.scroll;
-            entry.selected_target = self.selected_target;
-        }
-    }
-
-    fn restore_current_entry(&mut self) {
-        let Some(idx) = self.history_index else {
-            return;
+        let restored = {
+            let tab = self.tab_mut();
+            tab.save_current_position();
+            tab.active_request_id = None;
+            tab.loading = false;
+            tab.history_index = tab.history_index.map(|i| i + 1);
+            tab.restore_current_entry()
         };
-        let Some(entry) = self.history.get(idx) else {
-            return;
-        };
-
-        self.page_id = self.page_id.wrapping_add(1);
-        self.cached_layout = None;
-        self.scroll = entry.scroll;
-        self.selected_target = entry.selected_target;
         self.link_number_buf.clear();
-        self.address_bar = sanitize_inline(entry.page.url.as_str());
-        self.status_message = format!("Historia: {}", sanitize_inline(&entry.page.title));
+        if let Some((title, from_post)) = restored {
+            self.status_message = if from_post {
+                format!("Historia (wynik POST, nie wysłano ponownie): {title}")
+            } else {
+                format!("Historia: {title}")
+            };
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Press {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return;
         }
 
@@ -368,19 +1050,29 @@ impl App {
         match self.mode {
             Mode::Normal => self.handle_normal_key(key),
             Mode::EditingAddress => self.handle_editing_key(key),
+            Mode::EditingField => self.handle_field_editing_key(key),
         }
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
-        let max_scroll = self.total_lines.saturating_sub(self.viewport_height);
+        let max_scroll = self.tab().total_lines.saturating_sub(self.viewport_height);
         let page_step = self.viewport_height.saturating_sub(1).max(1);
 
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('J') => self.toggle_js_mode(),
+            KeyCode::Char('t') => self.new_tab(),
+            KeyCode::Char('x') => self.close_tab(),
+            KeyCode::Char('[') => self.prev_tab(),
+            KeyCode::Char(']') => self.next_tab(),
+            KeyCode::Char('b') => self.add_bookmark(),
+            KeyCode::Char('B') => self.open_bookmarks(),
+            KeyCode::Char('d') => self.delete_selected_bookmark(),
             KeyCode::Char('g') | KeyCode::Char('/') => {
                 self.mode = Mode::EditingAddress;
-                self.address_input = self.address_bar.clone();
+                self.address_input = self.tab().address_bar.clone();
+                self.address_cursor = self.address_input.chars().count();
                 self.link_number_buf.clear();
                 self.status_message = "Edycja adresu: Enter ładuje/szuka, Esc anuluje.".to_string();
             }
@@ -392,14 +1084,16 @@ impl App {
                     self.link_number_buf.clear();
                     self.status_message = "Wyczyszczono numer linku.".to_string();
                 } else {
-                    self.selected_target = None;
+                    self.tab_mut().selected_target = None;
                 }
             }
             KeyCode::Char(c) if c.is_ascii_digit() => {
                 if self.link_number_buf.len() < MAX_LINK_NUMBER_DIGITS {
                     self.link_number_buf.push(c);
-                    self.status_message =
-                        format!("Numer linku: {} (Enter otwiera, Esc anuluje)", self.link_number_buf);
+                    self.status_message = format!(
+                        "Numer linku: {} (Enter otwiera, Esc anuluje)",
+                        self.link_number_buf
+                    );
                 }
             }
             KeyCode::Backspace => {
@@ -420,103 +1114,128 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left => self.go_back(),
             KeyCode::Char('l') | KeyCode::Right => self.go_forward(),
             KeyCode::Char('j') | KeyCode::Down => {
-                self.scroll = (self.scroll + 1).min(max_scroll);
+                let tab = self.tab_mut();
+                tab.scroll = (tab.scroll + 1).min(max_scroll);
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.scroll = self.scroll.saturating_sub(1);
+                let tab = self.tab_mut();
+                tab.scroll = tab.scroll.saturating_sub(1);
             }
             KeyCode::PageDown | KeyCode::Char(' ') => {
-                self.scroll = self.scroll.saturating_add(page_step).min(max_scroll);
+                let tab = self.tab_mut();
+                tab.scroll = tab.scroll.saturating_add(page_step).min(max_scroll);
             }
             KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_sub(page_step);
+                let tab = self.tab_mut();
+                tab.scroll = tab.scroll.saturating_sub(page_step);
             }
             KeyCode::Home => {
-                self.scroll = 0;
+                self.tab_mut().scroll = 0;
             }
             KeyCode::End | KeyCode::Char('G') => {
-                self.scroll = max_scroll;
+                self.tab_mut().scroll = max_scroll;
             }
             _ => {}
         }
     }
 
     fn select_next_target(&mut self) {
-        let Some(targets) = self.cached_layout.as_ref().map(|c| &c.layout.targets) else {
-            self.status_message = "Brak linków na stronie.".to_string();
-            return;
-        };
-        let count = targets.len();
-        if count == 0 {
-            self.status_message = "Brak linków na stronie.".to_string();
-            return;
-        }
+        let next = {
+            let tab = self.tab();
+            let Some(targets) = tab.cached_layout.as_ref().map(|c| &c.layout.targets) else {
+                self.status_message = "Brak linków na stronie.".to_string();
+                return;
+            };
+            let count = targets.len();
+            if count == 0 {
+                self.status_message = "Brak linków na stronie.".to_string();
+                return;
+            }
 
-        let next = match self.selected_target {
-            Some(i) => (i + 1) % count,
-            None => targets
-                .iter()
-                .position(|t| t.line != usize::MAX && t.line >= self.scroll)
-                .unwrap_or(0),
+            match tab.selected_target {
+                Some(i) => (i + 1) % count,
+                None => targets
+                    .iter()
+                    .position(|t| t.line != usize::MAX && t.line >= tab.scroll)
+                    .unwrap_or(0),
+            }
         };
         self.focus_target(next);
     }
 
     fn select_prev_target(&mut self) {
-        let Some(targets) = self.cached_layout.as_ref().map(|c| &c.layout.targets) else {
-            self.status_message = "Brak linków na stronie.".to_string();
-            return;
-        };
-        let count = targets.len();
-        if count == 0 {
-            self.status_message = "Brak linków na stronie.".to_string();
-            return;
-        }
+        let viewport_height = self.viewport_height;
+        let prev = {
+            let tab = self.tab();
+            let Some(targets) = tab.cached_layout.as_ref().map(|c| &c.layout.targets) else {
+                self.status_message = "Brak linków na stronie.".to_string();
+                return;
+            };
+            let count = targets.len();
+            if count == 0 {
+                self.status_message = "Brak linków na stronie.".to_string();
+                return;
+            }
 
-        let viewport_bottom = self
-            .scroll
-            .saturating_add(self.viewport_height.saturating_sub(1));
-        let prev = match self.selected_target {
-            Some(0) => count - 1,
-            Some(i) => i - 1,
-            None => targets
-                .iter()
-                .rposition(|t| t.line != usize::MAX && t.line <= viewport_bottom)
-                .unwrap_or(count - 1),
+            let viewport_bottom = tab.scroll.saturating_add(viewport_height.saturating_sub(1));
+            match tab.selected_target {
+                Some(0) => count - 1,
+                Some(i) => i - 1,
+                None => targets
+                    .iter()
+                    .rposition(|t| t.line != usize::MAX && t.line <= viewport_bottom)
+                    .unwrap_or(count - 1),
+            }
         };
         self.focus_target(prev);
     }
 
     fn focus_target(&mut self, idx: usize) {
-        self.selected_target = Some(idx);
         self.link_number_buf.clear();
+        let viewport_height = self.viewport_height;
 
-        let Some(target) = self
-            .cached_layout
-            .as_ref()
-            .and_then(|c| c.layout.targets.get(idx))
-            .cloned()
-        else {
-            return;
-        };
+        let target = {
+            let tab = self.tab_mut();
+            tab.selected_target = Some(idx);
+            let Some(target) = tab
+                .cached_layout
+                .as_ref()
+                .and_then(|c| c.layout.targets.get(idx))
+                .cloned()
+            else {
+                return;
+            };
 
-        if target.line != usize::MAX {
-            if target.line < self.scroll {
-                self.scroll = target.line;
-            } else if target.line >= self.scroll + self.viewport_height {
-                self.scroll = target.line.saturating_sub(self.viewport_height.saturating_sub(1));
+            if target.line != usize::MAX {
+                if target.line < tab.scroll {
+                    tab.scroll = target.line;
+                } else if target.line >= tab.scroll + viewport_height {
+                    tab.scroll = target.line.saturating_sub(viewport_height.saturating_sub(1));
+                }
             }
-        }
-
-        let kind_label = match target.kind {
-            TargetKind::Link => "Link",
-            TargetKind::Image => "Obraz",
+            target
         };
-        self.status_message = format!(
-            "{kind_label} [{}]: {}",
-            target.number,
-            sanitize_inline(target.url.as_str())
-        );
+
+        self.status_message = match target.kind {
+            TargetKind::Link => format!(
+                "Link [{}]: {}",
+                target.number,
+                sanitize_inline(target.url.as_str())
+            ),
+            TargetKind::Image => format!(
+                "Obraz [{}]: {}",
+                target.number,
+                sanitize_inline(target.url.as_str())
+            ),
+            TargetKind::Field { .. } => {
+                let label = sanitize_inline(&target.label);
+                if label.is_empty() {
+                    format!("Pole formularza [{}]", target.number)
+                } else {
+                    format!("Pole [{}]: {label}", target.number)
+                }
+            }
+        };
     }
 
     fn activate_target(&mut self) {
@@ -527,6 +1246,7 @@ impl App {
                 return;
             };
             let target = self
+                .tab()
                 .cached_layout
                 .as_ref()
                 .and_then(|c| c.layout.targets.iter().find(|t| t.number == number))
@@ -540,8 +1260,9 @@ impl App {
             return;
         }
 
-        if let Some(idx) = self.selected_target {
+        if let Some(idx) = self.tab().selected_target {
             let target = self
+                .tab()
                 .cached_layout
                 .as_ref()
                 .and_then(|c| c.layout.targets.get(idx))
@@ -553,6 +1274,9 @@ impl App {
     }
 
     fn handle_editing_key(&mut self, key: KeyEvent) {
+        let char_len = self.address_input.chars().count();
+        self.address_cursor = self.address_cursor.min(char_len);
+
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
@@ -580,21 +1304,191 @@ impl App {
                     }
                 }
             }
+            KeyCode::Left => {
+                self.address_cursor = self.address_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                self.address_cursor = (self.address_cursor + 1).min(char_len);
+            }
+            KeyCode::Home => {
+                self.address_cursor = 0;
+            }
+            KeyCode::End => {
+                self.address_cursor = char_len;
+            }
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.address_cursor = 0;
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.address_cursor = char_len;
+            }
             KeyCode::Backspace => {
-                self.address_input.pop();
+                if self.address_cursor > 0 {
+                    let remove_idx = self.address_cursor - 1;
+                    let byte_idx = char_to_byte_idx(&self.address_input, remove_idx);
+                    self.address_input.remove(byte_idx);
+                    self.address_cursor = remove_idx;
+                }
+            }
+            KeyCode::Delete => {
+                if self.address_cursor < char_len {
+                    let byte_idx = char_to_byte_idx(&self.address_input, self.address_cursor);
+                    self.address_input.remove(byte_idx);
+                }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.address_input.clear();
+                self.address_cursor = 0;
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                self.address_input.push(c);
+                let byte_idx = char_to_byte_idx(&self.address_input, self.address_cursor);
+                self.address_input.insert(byte_idx, c);
+                self.address_cursor += 1;
             }
             _ => {}
         }
     }
+
+    fn handle_field_editing_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.field_edit = None;
+                self.mode = Mode::Normal;
+                self.status_message = "Anulowano edycję pola.".to_string();
+            }
+            KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                let Some(edit) = self.field_edit.take() else {
+                    return;
+                };
+                let should_auto_submit = {
+                    let Some(page) = self.tab_mut().current_page_mut() else {
+                        return;
+                    };
+                    let Some(form) = page.forms.get_mut(edit.form) else {
+                        return;
+                    };
+                    if let Some(field) = form.fields.get_mut(edit.field) {
+                        field.value = edit.value;
+                    }
+                    is_sole_text_input(form, edit.field)
+                };
+                self.tab_mut().invalidate_layout();
+
+                if should_auto_submit {
+                    self.submit_form(edit.form, None);
+                } else {
+                    self.status_message = "Zaktualizowano pole.".to_string();
+                }
+            }
+            _ => {
+                let Some(edit) = self.field_edit.as_mut() else {
+                    self.mode = Mode::Normal;
+                    return;
+                };
+                edit_line_key(&mut edit.value, &mut edit.cursor, key);
+            }
+        }
+    }
+}
+
+fn edit_line_key(buf: &mut String, cursor: &mut usize, key: KeyEvent) {
+    let char_len = buf.chars().count();
+    *cursor = (*cursor).min(char_len);
+
+    match key.code {
+        KeyCode::Left => *cursor = cursor.saturating_sub(1),
+        KeyCode::Right => *cursor = (*cursor + 1).min(char_len),
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = char_len,
+        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => *cursor = 0,
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => *cursor = char_len,
+        KeyCode::Backspace => {
+            if *cursor > 0 {
+                let remove_idx = *cursor - 1;
+                let byte_idx = char_to_byte_idx(buf, remove_idx);
+                buf.remove(byte_idx);
+                *cursor = remove_idx;
+            }
+        }
+        KeyCode::Delete => {
+            if *cursor < char_len {
+                let byte_idx = char_to_byte_idx(buf, *cursor);
+                buf.remove(byte_idx);
+            }
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            buf.clear();
+            *cursor = 0;
+        }
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            let byte_idx = char_to_byte_idx(buf, *cursor);
+            buf.insert(byte_idx, c);
+            *cursor += 1;
+        }
+        _ => {}
+    }
+}
+
+fn is_sole_text_input(form: &Form, field_idx: usize) -> bool {
+    let Some(field) = form.fields.get(field_idx) else {
+        return false;
+    };
+    if !matches!(field.kind, FieldKind::Text | FieldKind::Password) {
+        return false;
+    }
+    form.fields
+        .iter()
+        .filter(|f| !f.disabled && matches!(f.kind, FieldKind::Text | FieldKind::Password))
+        .count()
+        == 1
+}
+
+fn build_help_page() -> Page {
+    let url = Url::parse(HELP_PAGE_URL).expect("valid static help URL");
+    let items = [
+        ("g /", "Edycja adresu, zapytania lub :yt <fraza>"),
+        ("Tab / Shift+Tab", "Wybór kolejnego / poprzedniego linku lub pola"),
+        ("0-9 + Enter", "Otwarcie linku, obrazu lub pola po numerze"),
+        ("Enter", "Otwarcie wybranego linku, obrazu lub edycja/wysłanie pola"),
+        ("j / k / strzałki", "Przewijanie w dół / w górę (Spacja/PgDn/PgUp/Home/G)"),
+        ("h / l / Backspace", "Historia wstecz / naprzód"),
+        ("t / x / [ / ]", "Nowa karta / zamknij kartę / poprzednia / następna karta"),
+        ("b / B / d", "Dodaj zakładkę / lista zakładek / usuń zaznaczoną zakładkę"),
+        ("J", "Przełącz silnik HTML / Firefox JS"),
+        ("?", "Ta strona pomocy"),
+        ("q / Ctrl+C", "Wyjście z programu"),
+    ];
+    let mut blocks = Vec::with_capacity(items.len() + 1);
+    blocks.push(Block::Heading {
+        level: 1,
+        spans: vec![Span::Text("Pomoc — skróty klawiszowe".to_owned())],
+    });
+    for (keys, desc) in items {
+        blocks.push(Block::ListItem {
+            depth: 0,
+            marker: "•".to_owned(),
+            spans: vec![Span::Text(format!("{keys} — {desc}"))],
+        });
+    }
+    Page {
+        url,
+        title: "Pomoc".to_owned(),
+        blocks,
+        forms: Vec::new(),
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
 }
 
 fn parse_yt_command(input: &str) -> Option<&str> {
@@ -613,6 +1507,21 @@ fn parse_yt_command(input: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::engine::{Block, EngineError, Span};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_bookmarks_file(name: &str) -> PathBuf {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "termweb-app-test-{name}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("bookmarks")
+    }
 
     struct DummyEngine;
     impl Engine for DummyEngine {
@@ -621,12 +1530,17 @@ mod tests {
                 url: url.clone(),
                 title: url.to_string(),
                 blocks: vec![Block::Preformatted("ok".to_string())],
+                forms: Vec::new(),
             })
         }
     }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
     fn sample_page(url: &str, title: &str) -> Page {
@@ -644,6 +1558,7 @@ mod tests {
                     url: Url::parse("https://example.com/img.png").unwrap(),
                 },
             ],
+            forms: Vec::new(),
         }
     }
 
@@ -652,70 +1567,162 @@ mod tests {
         let mut app = App::new(Arc::new(DummyEngine));
         let url_old = Url::parse("https://old.example/").unwrap();
         let url_new = Url::parse("https://new.example/").unwrap();
+        let tab_id = app.tab().id;
 
-        app.active_request_id = Some(2);
-        app.loading = true;
+        app.tab_mut().active_request_id = Some(2);
+        app.tab_mut().loading = true;
 
         app.tx
             .send(LoadResult {
+                tab_id,
                 request_id: 2,
+                replace_current: false,
+                from_post: false,
                 result: Ok(Page {
                     url: url_new.clone(),
                     title: "new".to_string(),
                     blocks: vec![Block::Preformatted("new body".to_string())],
+                    forms: Vec::new(),
                 }),
             })
             .unwrap();
         app.tx
             .send(LoadResult {
+                tab_id,
                 request_id: 1,
+                replace_current: false,
+                from_post: false,
                 result: Ok(Page {
                     url: url_old,
                     title: "old".to_string(),
                     blocks: vec![Block::Preformatted("old body".to_string())],
+                    forms: Vec::new(),
                 }),
             })
             .unwrap();
 
         app.poll_loads();
 
-        assert!(!app.loading);
+        assert!(!app.loading());
         assert_eq!(app.current_page().unwrap().url, url_new);
         assert_eq!(app.current_page().unwrap().title, "new");
     }
 
     #[test]
+    fn load_error_restores_address_bar_to_current_page() {
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.tab_mut()
+            .push_history_page(sample_page("https://good.example/", "Good"));
+        let tab_id = app.tab().id;
+
+        app.tab_mut().active_request_id = Some(1);
+        app.tab_mut().loading = true;
+        app.tab_mut().address_bar = "https://broken.example/".to_string();
+
+        app.tx
+            .send(LoadResult {
+                tab_id,
+                request_id: 1,
+                replace_current: false,
+                from_post: false,
+                result: Err("timeout".to_string()),
+            })
+            .unwrap();
+
+        app.poll_loads();
+        assert!(!app.loading());
+        assert_eq!(app.address_bar(), "https://good.example/");
+        assert!(app.status_message.contains("timeout"));
+    }
+
+    #[test]
+    fn address_bar_editing_supports_cursor_movement_and_utf8() {
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.mode, Mode::EditingAddress);
+
+        for c in "aśćd".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.address_input, "aśćd");
+        assert_eq!(app.address_cursor, 4);
+
+        // Move left twice (between ś and ć), insert 'X'.
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.address_cursor, 2);
+        app.handle_key(key(KeyCode::Char('X')));
+        assert_eq!(app.address_input, "aśXćd");
+        assert_eq!(app.address_cursor, 3);
+
+        // Delete removes 'ć' at cursor.
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.address_input, "aśXd");
+        assert_eq!(app.address_cursor, 3);
+
+        // Backspace removes 'X' before cursor.
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.address_input, "aśd");
+        assert_eq!(app.address_cursor, 2);
+
+        // Home / End and Ctrl+A / Ctrl+E.
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.address_cursor, 0);
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.address_input, "0aśd");
+
+        app.handle_key(ctrl_key('e'));
+        assert_eq!(app.address_cursor, 4);
+        app.handle_key(ctrl_key('a'));
+        assert_eq!(app.address_cursor, 0);
+        app.handle_key(ctrl_key('u'));
+        assert!(app.address_input.is_empty());
+        assert_eq!(app.address_cursor, 0);
+    }
+
+    #[test]
+    fn key_repeat_scrolls_and_moves_cursor() {
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.tab_mut().total_lines = 10;
+        app.viewport_height = 3;
+
+        let mut repeat_j = key(KeyCode::Char('j'));
+        repeat_j.kind = KeyEventKind::Repeat;
+        app.handle_key(repeat_j);
+        assert_eq!(app.scroll(), 1);
+    }
+
+    #[test]
     fn tab_and_shift_tab_select_targets_and_scroll_into_view() {
         let mut app = App::new(Arc::new(DummyEngine));
-        app.push_history_page(sample_page("https://example.com/", "Start"));
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/", "Start"));
         app.viewport_height = 3;
         app.ensure_layout(40);
 
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.selected_target, Some(0));
-        assert_eq!(app.scroll, 0);
+        assert_eq!(app.selected_target(), Some(0));
+        assert_eq!(app.scroll(), 0);
 
-        // Second target is the image below the preformatted block; viewport should scroll down.
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.selected_target, Some(1));
-        assert!(app.scroll > 0);
+        assert_eq!(app.selected_target(), Some(1));
+        assert!(app.scroll() > 0);
 
-        // Shift+Tab wraps back to target 0 and scrolls up.
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.selected_target, Some(0));
-        assert_eq!(app.scroll, 0);
+        assert_eq!(app.selected_target(), Some(0));
+        assert_eq!(app.scroll(), 0);
     }
 
     #[test]
     fn numeric_jump_and_image_target_handling() {
         let mut app = App::new(Arc::new(DummyEngine));
-        app.push_history_page(sample_page("https://example.com/", "Start"));
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/", "Start"));
         app.ensure_layout(40);
 
-        // Type '2' + Enter -> target #2 is an image, queues MediaKind::Image playback.
         app.handle_key(key(KeyCode::Char('2')));
         app.handle_key(key(KeyCode::Enter));
-        assert!(!app.loading);
+        assert!(!app.loading());
         assert_eq!(
             app.take_pending_play(),
             Some(PendingPlay {
@@ -725,11 +1732,10 @@ mod tests {
         );
         assert!(app.link_number_buf.is_empty());
 
-        // Type '1' + Enter -> target #1 is a link, triggers load.
         app.handle_key(key(KeyCode::Char('1')));
         app.handle_key(key(KeyCode::Enter));
-        assert!(app.loading);
-        assert_eq!(app.address_bar, "https://example.com/1");
+        assert!(app.loading());
+        assert_eq!(app.address_bar(), "https://example.com/1");
     }
 
     #[test]
@@ -758,35 +1764,32 @@ mod tests {
                     url: Url::parse("https://example.com/4").unwrap(),
                 }]),
             ],
+            forms: Vec::new(),
         };
 
         let mut app = App::new(Arc::new(DummyEngine));
-        app.push_history_page(page);
+        app.tab_mut().push_history_page(page);
         let layout = app.ensure_layout(40).unwrap();
         let line1 = layout.targets[1].line;
         let line2 = layout.targets[2].line;
         let line3 = layout.targets[3].line;
         assert!(line1 > 0 && line2 > line1 && line3 > line2);
 
-        // Scroll past Link 1 so Link 2 and Link 3 are inside the viewport.
-        app.scroll = line1;
+        app.tab_mut().scroll = line1;
         app.viewport_height = line2 - line1 + 1;
-        app.selected_target = None;
+        app.tab_mut().selected_target = None;
 
-        // First Tab picks Link 2 (first visible at/below scroll).
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.selected_target, Some(1));
+        assert_eq!(app.selected_target(), Some(1));
 
-        // Reset selection and press Shift+Tab -> picks Link 3 (last visible at/above bottom).
-        app.selected_target = None;
+        app.tab_mut().selected_target = None;
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.selected_target, Some(2));
+        assert_eq!(app.selected_target(), Some(2));
 
-        // When scrolled past the last link, first Tab wraps to target 0.
-        app.selected_target = None;
-        app.scroll = line3 + 1;
+        app.tab_mut().selected_target = None;
+        app.tab_mut().scroll = line3 + 1;
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.selected_target, Some(0));
+        assert_eq!(app.selected_target(), Some(0));
     }
 
     #[test]
@@ -795,7 +1798,7 @@ mod tests {
 
         let video_url = Url::parse("https://youtu.be/dQw4w9WgXcQ").unwrap();
         app.open_url(video_url.clone());
-        assert!(!app.loading);
+        assert!(!app.loading());
         assert_eq!(
             app.take_pending_play(),
             Some(PendingPlay {
@@ -806,7 +1809,7 @@ mod tests {
 
         let channel_url = Url::parse("https://www.youtube.com/@rustlang").unwrap();
         app.open_url(channel_url);
-        assert!(app.loading);
+        assert!(app.loading());
         assert_eq!(app.take_pending_play(), None);
     }
 
@@ -821,7 +1824,7 @@ mod tests {
     }
 
     #[test]
-    fn toggle_js_mode_switches_engine_and_reloads_current_page() {
+    fn toggle_js_mode_reloads_in_place_without_duplicating_or_wiping_history() {
         struct TaggedEngine(&'static str);
         impl Engine for TaggedEngine {
             fn load(&self, url: &Url) -> Result<Page, EngineError> {
@@ -829,6 +1832,7 @@ mod tests {
                     url: url.clone(),
                     title: self.0.to_string(),
                     blocks: vec![Block::Preformatted(self.0.to_string())],
+                    forms: Vec::new(),
                 })
             }
         }
@@ -837,76 +1841,403 @@ mod tests {
             Arc::new(TaggedEngine("static")),
             Arc::new(TaggedEngine("firefox")),
             false,
+            None,
         );
-        assert!(!app.js_mode);
+        assert!(!app.js_mode());
 
         // Toggle with no page loaded yet: updates mode & status without starting a load.
         app.handle_key(key(KeyCode::Char('J')));
-        assert!(app.js_mode);
-        assert!(!app.loading);
+        assert!(app.js_mode());
+        assert!(!app.loading());
         assert!(app.status_message.contains("Firefox"));
 
-        // Toggle back to static and push a page, then press J to reload with Firefox engine.
+        // Toggle back to static, push A and B, go back to A, then toggle JS on A.
         app.handle_key(key(KeyCode::Char('J')));
-        assert!(!app.js_mode);
-        app.push_history_page(sample_page("https://example.com/", "Initial"));
+        assert!(!app.js_mode());
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/a", "A"));
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/b", "B"));
+        app.go_back();
+        assert_eq!(app.current_page().unwrap().title, "A");
 
         app.handle_key(key(KeyCode::Char('J')));
-        assert!(app.js_mode);
-        assert!(app.loading);
+        assert!(app.js_mode());
+        assert!(app.loading());
 
-        // Wait for background thread to deliver the Firefox-tagged page.
-        let msg = app.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let msg = app
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
         app.tx.send(msg).unwrap();
         app.poll_loads();
-        assert!(!app.loading);
+
+        assert!(!app.loading());
         assert_eq!(app.current_page().unwrap().title, "firefox");
+        // History length stayed 2 and forward entry B is still preserved.
+        assert_eq!(app.tab().history.len(), 2);
+        app.go_forward();
+        assert_eq!(app.current_page().unwrap().title, "B");
+    }
+
+    #[test]
+    fn tabs_have_independent_state_and_route_async_responses_to_origin_tab() {
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.tab_mut()
+            .push_history_page(sample_page("https://tab1.example/", "Tab1"));
+        app.tab_mut().scroll = 5;
+        let tab1_id = app.tab().id;
+
+        // Cannot close the last remaining tab.
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.tab_count(), 1);
+
+        // Start a load in tab 1, then open tab 2 and switch to it.
+        app.tab_mut().active_request_id = Some(10);
+        app.tab_mut().loading = true;
+
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab, 1);
+        assert!(app.current_page().is_none());
+
+        // Toggle JS mode only in tab 2.
+        app.handle_key(key(KeyCode::Char('J')));
+        assert!(app.js_mode());
+
+        // Response for tab 1 arrives while tab 2 is active.
+        app.tx
+            .send(LoadResult {
+                tab_id: tab1_id,
+                request_id: 10,
+                replace_current: false,
+                from_post: false,
+                result: Ok(sample_page("https://tab1.example/next", "Tab1Next")),
+            })
+            .unwrap();
+        app.poll_loads();
+
+        // Tab 2 is still empty and still in JS mode.
+        assert!(app.current_page().is_none());
+        assert!(app.js_mode());
+
+        // Switch back to tab 1 with '[': it received Tab1Next and stayed in HTML mode.
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!(app.active_tab, 0);
+        assert!(!app.js_mode());
+        assert_eq!(app.current_page().unwrap().title, "Tab1Next");
+
+        // Switch with ']' and close tab 2 with 'x'.
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.active_tab, 1);
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.current_page().unwrap().title, "Tab1Next");
+    }
+
+    #[test]
+    fn bookmarks_add_open_delete_and_surface_corruption() {
+        let path = temp_bookmarks_file("flow");
+        let dir = path.parent().unwrap().to_path_buf();
+        let mut app = App::new(Arc::new(DummyEngine)).with_bookmarks_path(path.clone());
+
+        app.tab_mut()
+            .push_history_page(sample_page("https://rust-lang.org/", "Rust"));
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(app.status_message.contains("Dodano"));
+
+        // Duplicate is rejected cleanly.
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(app.status_message.contains("już w zakładkach"));
+
+        // Open bookmarks list as a normal Page with links.
+        app.handle_key(key(KeyCode::Char('B')));
+        assert_eq!(app.current_page().unwrap().url.as_str(), BOOKMARKS_PAGE_URL);
+        app.ensure_layout(60);
+
+        // Select bookmark #1 with Tab and delete it with 'd'.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.status_message.contains("Usunięto zakładkę"));
+        assert!(storage::load_bookmarks(&path).unwrap().is_empty());
+
+        // Corrupted file surfaces visible error and is NOT overwritten.
+        fs::write(&path, b"corrupted!").unwrap();
+        app.handle_key(key(KeyCode::Char('B')));
+        assert!(app.status_message.contains("Uszkodzony plik zakładek"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "corrupted!");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn history_back_and_forward_restore_scroll_and_cap_size() {
         let mut app = App::new(Arc::new(DummyEngine));
-        app.push_history_page(sample_page("https://example.com/a", "A"));
-        app.scroll = 4;
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/a", "A"));
+        app.tab_mut().scroll = 4;
 
-        app.push_history_page(sample_page("https://example.com/b", "B"));
-        app.scroll = 2;
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/b", "B"));
+        app.tab_mut().scroll = 2;
 
         app.handle_key(key(KeyCode::Char('h')));
         assert_eq!(app.current_page().unwrap().title, "A");
-        assert_eq!(app.scroll, 4);
+        assert_eq!(app.scroll(), 4);
 
         app.handle_key(key(KeyCode::Char('l')));
         assert_eq!(app.current_page().unwrap().title, "B");
-        assert_eq!(app.scroll, 2);
+        assert_eq!(app.scroll(), 2);
 
-        // Navigating to a new page after going back drops forward history.
         app.handle_key(key(KeyCode::Backspace));
         assert_eq!(app.current_page().unwrap().title, "A");
-        app.push_history_page(sample_page("https://example.com/c", "C"));
-        assert_eq!(app.history.len(), 2);
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/c", "C"));
+        assert_eq!(app.tab().history.len(), 2);
         assert_eq!(app.current_page().unwrap().title, "C");
 
-        // Cap at MAX_HISTORY.
         for i in 0..60 {
-            app.push_history_page(sample_page(
+            app.tab_mut().push_history_page(sample_page(
                 &format!("https://example.com/{i}"),
                 &format!("P{i}"),
             ));
         }
-        assert_eq!(app.history.len(), MAX_HISTORY);
+        assert_eq!(app.tab().history.len(), MAX_HISTORY);
     }
 
     #[test]
     fn layout_cache_reuses_same_page_and_width_and_invalidates_on_change() {
         let mut app = App::new(Arc::new(DummyEngine));
-        app.push_history_page(sample_page("https://example.com/", "Cache"));
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/", "Cache"));
 
         let ptr1 = app.ensure_layout(40).unwrap() as *const PageLayout;
         let ptr2 = app.ensure_layout(40).unwrap() as *const PageLayout;
         assert_eq!(ptr1, ptr2);
 
         app.ensure_layout(20);
-        assert_eq!(app.cached_layout.as_ref().unwrap().width, 20);
+        assert_eq!(app.tab().cached_layout.as_ref().unwrap().width, 20);
+    }
+
+    #[test]
+    fn form_fields_edit_toggle_select_and_refresh_layout() {
+        use crate::engine::{Field, FormEnctype, SelectOption};
+
+        let page = Page {
+            url: Url::parse("https://example.com/form").unwrap(),
+            title: "Form".to_string(),
+            blocks: vec![
+                Block::Field { form: 0, field: 0 },
+                Block::Field { form: 0, field: 1 },
+                Block::Field { form: 0, field: 2 },
+                Block::Field { form: 0, field: 3 },
+                Block::Field { form: 0, field: 4 },
+                Block::Field { form: 0, field: 5 },
+            ],
+            forms: vec![Form {
+                method: FormMethod::Post,
+                action: Url::parse("https://example.com/submit").unwrap(),
+                enctype: FormEnctype::UrlEncoded,
+                fields: vec![
+                    Field {
+                        name: "user".into(),
+                        label: "Użytkownik".into(),
+                        value: String::new(),
+                        kind: FieldKind::Text,
+                        disabled: false,
+                    },
+                    Field {
+                        name: "pass".into(),
+                        label: "Hasło".into(),
+                        value: String::new(),
+                        kind: FieldKind::Password,
+                        disabled: false,
+                    },
+                    Field {
+                        name: "remember".into(),
+                        label: "Zapamiętaj".into(),
+                        value: "1".into(),
+                        kind: FieldKind::Checkbox { checked: false },
+                        disabled: false,
+                    },
+                    Field {
+                        name: "plan".into(),
+                        label: "Free".into(),
+                        value: "free".into(),
+                        kind: FieldKind::Radio { checked: true },
+                        disabled: false,
+                    },
+                    Field {
+                        name: "plan".into(),
+                        label: "Pro".into(),
+                        value: "pro".into(),
+                        kind: FieldKind::Radio { checked: false },
+                        disabled: false,
+                    },
+                    Field {
+                        name: "lang".into(),
+                        label: "Język".into(),
+                        value: "pl".into(),
+                        kind: FieldKind::Select {
+                            options: vec![
+                                SelectOption {
+                                    value: "pl".into(),
+                                    label: "Polski".into(),
+                                },
+                                SelectOption {
+                                    value: "en".into(),
+                                    label: "English".into(),
+                                },
+                            ],
+                        },
+                        disabled: false,
+                    },
+                ],
+            }],
+        };
+
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.tab_mut().push_history_page(page);
+        app.ensure_layout(60);
+
+        // Edit text field #1 -> "ala"
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::EditingField);
+        for c in "ala".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.current_page().unwrap().forms[0].fields[0].value, "ala");
+        assert!(app.tab().cached_layout.is_none());
+        app.ensure_layout(60);
+
+        // Toggle checkbox #3
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.current_page().unwrap().forms[0].fields[2].kind,
+            FieldKind::Checkbox { checked: true }
+        );
+        assert!(app.tab().cached_layout.is_none());
+        app.ensure_layout(60);
+
+        // Select radio #5 -> unchecks #4
+        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.current_page().unwrap().forms[0].fields[3].kind,
+            FieldKind::Radio { checked: false }
+        );
+        assert_eq!(
+            app.current_page().unwrap().forms[0].fields[4].kind,
+            FieldKind::Radio { checked: true }
+        );
+        app.ensure_layout(60);
+
+        // Cycle select #6 -> "en"
+        app.handle_key(key(KeyCode::Char('6')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.current_page().unwrap().forms[0].fields[5].value, "en");
+    }
+
+    #[test]
+    fn enter_in_sole_text_input_submits_form_and_clears_password_and_guards_post_history() {
+        use crate::engine::{Field, FormEnctype, FormRequest};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingEngine {
+            loads: Arc<AtomicUsize>,
+            submits: Arc<AtomicUsize>,
+        }
+        impl Engine for RecordingEngine {
+            fn load(&self, url: &Url) -> Result<Page, EngineError> {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                Ok(sample_page(url.as_str(), "Loaded"))
+            }
+            fn submit(&self, req: &FormRequest) -> Result<Page, EngineError> {
+                self.submits.fetch_add(1, Ordering::SeqCst);
+                Ok(Page {
+                    url: req.url.clone(),
+                    title: "Po wysłaniu".to_string(),
+                    blocks: vec![Block::Paragraph(vec![Span::Text("Zalogowano".into())])],
+                    forms: Vec::new(),
+                })
+            }
+        }
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let submits = Arc::new(AtomicUsize::new(0));
+        let engine = Arc::new(RecordingEngine {
+            loads: Arc::clone(&loads),
+            submits: Arc::clone(&submits),
+        });
+
+        let login_page = Page {
+            url: Url::parse("https://example.com/login").unwrap(),
+            title: "Login".to_string(),
+            blocks: vec![Block::Field { form: 0, field: 0 }],
+            forms: vec![Form {
+                method: FormMethod::Post,
+                action: Url::parse("https://example.com/login").unwrap(),
+                enctype: FormEnctype::UrlEncoded,
+                fields: vec![Field {
+                    name: "pw".into(),
+                    label: "Hasło".into(),
+                    value: String::new(),
+                    kind: FieldKind::Password,
+                    disabled: false,
+                }],
+            }],
+        };
+
+        let mut app = App::new(engine);
+        app.tab_mut().push_history_page(login_page);
+        app.ensure_layout(60);
+
+        // Enter on sole password field -> edit -> type secret -> Enter submits automatically.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        for c in "SuP3rS3cr3t".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.loading());
+        assert!(!app.status_message.contains("SuP3rS3cr3t"));
+        assert!(!app.address_bar().contains("SuP3rS3cr3t"));
+        // Password must be cleared from the stored login page in history immediately.
+        assert!(app.current_page().unwrap().forms[0].fields[0].value.is_empty());
+
+        let msg = app
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        app.tx.send(msg).unwrap();
+        app.poll_loads();
+        assert_eq!(submits.load(Ordering::SeqCst), 1);
+        assert_eq!(app.current_page().unwrap().title, "Po wysłaniu");
+
+        // Back / forward / J on a POST result must NOT re-submit or re-load.
+        app.go_back();
+        assert_eq!(app.current_page().unwrap().title, "Login");
+        app.go_forward();
+        assert_eq!(app.current_page().unwrap().title, "Po wysłaniu");
+        assert!(app.status_message.contains("POST"));
+
+        app.handle_key(key(KeyCode::Char('J')));
+        assert!(!app.loading());
+        assert_eq!(submits.load(Ordering::SeqCst), 1);
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn question_mark_opens_help_page() {
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(app.current_page().unwrap().url.as_str(), HELP_PAGE_URL);
+        assert_eq!(app.current_page().unwrap().title, "Pomoc");
     }
 }

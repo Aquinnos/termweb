@@ -7,7 +7,9 @@ license = "MIT"
 [dependencies]
 ratatui = "0.30"
 crossterm = "0.29"
-reqwest = { version = "0.13", features = ["blocking", "gzip"] }
+reqwest = { version = "0.13", features = ["blocking", "gzip", "cookies"] }
+cookie_store = "0.22"
+psl = "2"
 scraper = "0.29"
 url = "2"
 unicode-width = "0.2"

@@ -178,7 +178,12 @@ pub fn build_results_page(query: &str, videos: &[Video]) -> Page {
         }
     }
 
-    Page { url, title, blocks }
+    Page {
+        url,
+        title,
+        blocks,
+        forms: Vec::new(),
+    }
 }
 
 fn format_video_label(video: &Video) -> String {

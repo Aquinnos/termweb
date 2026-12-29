@@ -14,7 +14,7 @@ use tungstenite::{Message, WebSocket};
 use url::{Host, Url};
 
 use crate::engine::static_html::parse_html;
-use crate::engine::{Engine, EngineError, Page};
+use crate::engine::{Engine, EngineError, FormRequest, Page};
 use crate::net::{MAX_BODY_BYTES, NetError, REQUEST_TIMEOUT};
 
 const FIREFOX_BINARIES: &[&str] = &["firefox", "firefox-esr"];
@@ -247,6 +247,12 @@ impl Engine for FirefoxEngine {
                 Err(err)
             }
         }
+    }
+
+    fn submit(&self, _request: &FormRequest) -> Result<Page, EngineError> {
+        Err(EngineError::Form(
+            "Wysyłanie formularzy nie jest obsługiwane w trybie Firefox (JS)".to_string(),
+        ))
     }
 }
 
@@ -812,6 +818,20 @@ mod tests {
             EngineError::Net(NetError::UnsupportedScheme(_))
         ));
         assert!(engine.state.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn submit_returns_clear_polish_unsupported_error() {
+        let engine = FirefoxEngine::new();
+        let req = FormRequest {
+            method: crate::engine::FormMethod::Post,
+            url: Url::parse("https://example.com/login").unwrap(),
+            body: Some("a=1".into()),
+            source_url: Url::parse("https://example.com/").unwrap(),
+            has_password: false,
+        };
+        let err = engine.submit(&req).unwrap_err();
+        assert!(err.to_string().contains("nie jest obsługiwane"));
     }
 
     #[test]

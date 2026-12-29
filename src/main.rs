@@ -4,6 +4,7 @@ mod layout;
 mod media;
 mod net;
 mod sanitize;
+mod storage;
 mod ui;
 mod youtube;
 
@@ -23,6 +24,7 @@ use crate::app::App;
 use crate::engine::firefox::FirefoxEngine;
 use crate::engine::static_html::StaticHtml;
 use crate::media::{MediaError, MediaKind, TermEnv, VideoMode};
+use crate::net::CookieJar;
 use crate::sanitize::sanitize_inline;
 
 const USAGE: &str = "Użycie: termweb [--video drm|kitty|sixel|tct] [--js] [adres]";
@@ -117,7 +119,9 @@ fn main() -> ExitCode {
     let term_env = TermEnv::from_env();
     let video_mode = media::detect_mode(cli.video_mode, &term_env);
 
-    let static_engine = match StaticHtml::new() {
+    let (cookies, cookies_save_path, cookie_startup_error) = load_initial_cookies();
+
+    let static_engine = match StaticHtml::with_cookies(Arc::clone(&cookies)) {
         Ok(engine) => Arc::new(engine),
         Err(err) => {
             eprintln!(
@@ -130,14 +134,19 @@ fn main() -> ExitCode {
     let firefox_engine = Arc::new(FirefoxEngine::new());
 
     let signals = register_termination_signals();
+    let bookmarks_path = storage::default_bookmarks_path().ok();
 
     let mut app = App::with_engines(
-        static_engine,
+        Arc::clone(&static_engine) as Arc<dyn crate::engine::Engine>,
         Arc::clone(&firefox_engine) as Arc<dyn crate::engine::Engine>,
         cli.js_mode,
+        bookmarks_path,
     );
     if let Some(url) = initial_url {
         app.open_url(url);
+    }
+    if let Some(err_msg) = cookie_startup_error {
+        app.set_cookie_warning(err_msg);
     }
 
     // ratatui::init() installs a panic hook that calls ratatui::restore().
@@ -146,12 +155,40 @@ fn main() -> ExitCode {
     ratatui::restore();
     firefox_engine.shutdown();
 
+    if let Some(ref path) = cookies_save_path
+        && let Err(err) = static_engine.save_cookies(path)
+    {
+        eprintln!("Błąd zapisu cookies: {}", sanitize_inline(&err.to_string()));
+    }
+
     if let Err(err) = run_result {
         eprintln!("Błąd terminala: {}", sanitize_inline(&err.to_string()));
         return ExitCode::FAILURE;
     }
 
     ExitCode::SUCCESS
+}
+
+/// Loads persistent cookies at startup.
+///
+/// If the cookie file is corrupted, returns a fresh in-memory jar, `None` for the save path
+/// (so the corrupted file is NOT overwritten on exit), and a visible Polish error message.
+fn load_initial_cookies() -> (Arc<CookieJar>, Option<std::path::PathBuf>, Option<String>) {
+    match net::default_cookies_path() {
+        Ok(path) => match CookieJar::load(&path) {
+            Ok(jar) => (Arc::new(jar), Some(path), None),
+            Err(err) => (
+                Arc::new(CookieJar::new()),
+                None,
+                Some(format!("Błąd cookies: {}", sanitize_inline(&err.to_string()))),
+            ),
+        },
+        Err(err) => (
+            Arc::new(CookieJar::new()),
+            None,
+            Some(format!("Błąd cookies: {}", sanitize_inline(&err.to_string()))),
+        ),
+    }
 }
 
 fn run_loop(
@@ -182,10 +219,16 @@ fn run_loop(
 
         terminal.draw(|frame| ui::render(frame, app))?;
 
-        if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-        {
-            app.handle_key(key);
+        match event::poll(Duration::from_millis(50)) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) => app.handle_key(key),
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            },
+            Ok(false) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
 
         if app.should_quit {
@@ -206,7 +249,9 @@ fn play_with_suspended_tui(
     disable_raw_mode()?;
     execute!(stdout, LeaveAlternateScreen, cursor::Show)?;
 
-    let play_result = run_with_caught_sigint(|| media::play(url, kind, mode, env));
+    // SIGINT is already caught by a custom signal-hook handler in termweb (not SIG_IGN),
+    // so mpv inherits SIG_DFL after exec and handles Ctrl+C normally while termweb survives.
+    let play_result = media::play(url, kind, mode, env);
     // Ctrl+C while mpv owns the terminal stops mpv, not termweb.
     interrupt.store(false, Ordering::Relaxed);
 
@@ -244,32 +289,6 @@ fn register_termination_signals() -> Signals {
 #[cfg(not(unix))]
 fn register_termination_signals() -> Signals {
     Signals::default()
-}
-
-/// Catches SIGINT in termweb for the duration of `f` using a custom signal
-/// handler (not `SIG_IGN`), so child processes like `mpv` inherit `SIG_DFL`
-/// after `exec` and still terminate normally on Ctrl+C.
-#[cfg(unix)]
-fn run_with_caught_sigint<T>(f: impl FnOnce() -> T) -> T {
-    use std::sync::atomic::AtomicBool;
-
-    struct SigGuard(Option<signal_hook::SigId>);
-    impl Drop for SigGuard {
-        fn drop(&mut self) {
-            if let Some(id) = self.0.take() {
-                signal_hook::low_level::unregister(id);
-            }
-        }
-    }
-
-    let flag = Arc::new(AtomicBool::new(false));
-    let _guard = SigGuard(signal_hook::flag::register(signal_hook::consts::SIGINT, flag).ok());
-    f()
-}
-
-#[cfg(not(unix))]
-fn run_with_caught_sigint<T>(f: impl FnOnce() -> T) -> T {
-    f()
 }
 
 #[cfg(test)]

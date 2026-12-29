@@ -1,13 +1,14 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use url::Url;
 
-use crate::engine::{Block, Page, Span};
+use crate::engine::{Block, Field, FieldKind, Page, Span};
 use crate::sanitize::{sanitize_inline, sanitize_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     Link,
     Image,
+    Field { form: usize, field: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,12 +56,7 @@ pub fn layout_page(page: &Page, width: usize) -> PageLayout {
         match block {
             Block::Heading { level, spans } => {
                 let prefix = format!("{} ", "#".repeat((*level).clamp(1, 6) as usize));
-                builder.layout_inline(
-                    spans,
-                    SegmentStyle::Heading(*level),
-                    &prefix,
-                    "",
-                );
+                builder.layout_inline(spans, SegmentStyle::Heading(*level), &prefix, "");
                 builder.push_blank_line();
             }
             Block::Paragraph(spans) => {
@@ -104,6 +100,38 @@ pub fn layout_page(page: &Page, width: usize) -> PageLayout {
                 builder.push_hard_wrapped(&text, SegmentStyle::Normal, Some(target_index));
                 builder.push_blank_line();
             }
+            Block::Field {
+                form: form_idx,
+                field: field_idx,
+            } => {
+                let Some(form) = page.forms.get(*form_idx) else {
+                    continue;
+                };
+                let Some(field) = form.fields.get(*field_idx) else {
+                    continue;
+                };
+                if matches!(field.kind, FieldKind::Hidden) {
+                    continue;
+                }
+
+                let rendered = format_field_display(field);
+                if field.disabled {
+                    let text = format!("{rendered} (nieaktywne)");
+                    builder.push_hard_wrapped(&text, SegmentStyle::Normal, None);
+                } else {
+                    let target_index = builder.register_target(
+                        TargetKind::Field {
+                            form: *form_idx,
+                            field: *field_idx,
+                        },
+                        sanitize_inline(&field.label),
+                        form.action.clone(),
+                    );
+                    let number = target_index + 1;
+                    let text = format!("{rendered} [{number}]");
+                    builder.push_hard_wrapped(&text, SegmentStyle::Normal, Some(target_index));
+                }
+            }
             Block::Rule => {
                 builder.lines.push(LaidOutLine {
                     segments: vec![Segment {
@@ -130,6 +158,68 @@ pub fn layout_page(page: &Page, width: usize) -> PageLayout {
         width: max_width,
         lines: builder.lines,
         targets: builder.targets,
+    }
+}
+
+fn format_field_display(field: &Field) -> String {
+    let label = sanitize_inline(&field.label);
+    let prefix = if label.is_empty() {
+        String::new()
+    } else {
+        format!("{label}: ")
+    };
+
+    match &field.kind {
+        FieldKind::Text | FieldKind::TextArea => {
+            let val = sanitize_inline(&field.value);
+            if val.is_empty() {
+                format!("{prefix}[____]")
+            } else {
+                format!("{prefix}[{val}]")
+            }
+        }
+        FieldKind::Password => {
+            let count = field.value.chars().count();
+            if count == 0 {
+                format!("{prefix}[____]")
+            } else {
+                format!("{prefix}[{}]", "*".repeat(count))
+            }
+        }
+        FieldKind::Hidden => String::new(),
+        FieldKind::Checkbox { checked } => {
+            let mark = if *checked { "x" } else { " " };
+            if label.is_empty() {
+                format!("[{mark}]")
+            } else {
+                format!("[{mark}] {label}")
+            }
+        }
+        FieldKind::Radio { checked } => {
+            let mark = if *checked { "*" } else { " " };
+            if label.is_empty() {
+                format!("({mark})")
+            } else {
+                format!("({mark}) {label}")
+            }
+        }
+        FieldKind::Select { options } => {
+            let current = options
+                .iter()
+                .find(|o| o.value == field.value)
+                .map(|o| sanitize_inline(&o.label))
+                .unwrap_or_else(|| sanitize_inline(&field.value));
+            format!("{prefix}[{current} ▾]")
+        }
+        FieldKind::Submit => {
+            let text = if label.is_empty() {
+                "Wyślij".to_string()
+            } else {
+                label
+            };
+            format!("[[ {text} ]]")
+        }
+        FieldKind::File => format!("{prefix}[plik (nieobsługiwane)]"),
     }
 }
 
@@ -418,6 +508,7 @@ fn push_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{Form, FormEnctype, FormMethod};
 
     fn line_text(line: &LaidOutLine) -> String {
         line.segments.iter().map(|s| s.text.as_str()).collect()
@@ -431,6 +522,7 @@ mod tests {
             blocks: vec![Block::Paragraph(vec![Span::Text(
                 "ala ma kota superdlugieslowo".to_string(),
             )])],
+            forms: Vec::new(),
         };
 
         let layout = layout_page(&page, 10);
@@ -444,6 +536,7 @@ mod tests {
             url: Url::parse("https://example.com/").unwrap(),
             title: "Pre".to_string(),
             blocks: vec![Block::Preformatted("  12345678\nabc".to_string())],
+            forms: Vec::new(),
         };
 
         let layout = layout_page(&page, 6);
@@ -473,6 +566,7 @@ mod tests {
                     url: img_url.clone(),
                 },
             ],
+            forms: Vec::new(),
         };
 
         let layout = layout_page(&page, 40);
@@ -500,11 +594,74 @@ mod tests {
     }
 
     #[test]
+    fn renders_form_fields_as_targets_and_masks_passwords() {
+        let page = Page {
+            url: Url::parse("https://example.com/login").unwrap(),
+            title: "Login".to_string(),
+            blocks: vec![
+                Block::Field { form: 0, field: 0 },
+                Block::Field { form: 0, field: 1 },
+                Block::Field { form: 0, field: 2 },
+            ],
+            forms: vec![Form {
+                method: FormMethod::Post,
+                action: Url::parse("https://example.com/login").unwrap(),
+                enctype: FormEnctype::UrlEncoded,
+                fields: vec![
+                    Field {
+                        name: "u".into(),
+                        label: "Login".into(),
+                        value: "alice".into(),
+                        kind: FieldKind::Text,
+                        disabled: false,
+                    },
+                    Field {
+                        name: "p".into(),
+                        label: "Hasło".into(),
+                        value: "tajne".into(),
+                        kind: FieldKind::Password,
+                        disabled: false,
+                    },
+                    Field {
+                        name: "s".into(),
+                        label: "Zaloguj".into(),
+                        value: String::new(),
+                        kind: FieldKind::Submit,
+                        disabled: false,
+                    },
+                ],
+            }],
+        };
+
+        let layout = layout_page(&page, 50);
+        assert_eq!(layout.targets.len(), 3);
+        assert_eq!(
+            layout.targets[0].kind,
+            TargetKind::Field { form: 0, field: 0 }
+        );
+        assert_eq!(
+            layout.targets[1].kind,
+            TargetKind::Field { form: 0, field: 1 }
+        );
+        assert_eq!(
+            layout.targets[2].kind,
+            TargetKind::Field { form: 0, field: 2 }
+        );
+
+        let texts: Vec<String> = layout.lines.iter().map(line_text).collect();
+        assert_eq!(texts[0], "Login: [alice] [1]");
+        assert_eq!(texts[1], "Hasło: [*****] [2]");
+        assert!(!texts[1].contains("tajne"));
+        assert_eq!(texts[2], "[[ Zaloguj ]] [3]");
+    }
+
+    #[test]
     fn handles_wide_unicode_characters_by_display_width() {
         let page = Page {
             url: Url::parse("https://example.com/").unwrap(),
             title: "Wide".to_string(),
             blocks: vec![Block::Paragraph(vec![Span::Text("日本語テスト".to_string())])],
+            forms: Vec::new(),
         };
 
         // Each CJK char has display width 2; width 6 fits 3 chars per line.

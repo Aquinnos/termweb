@@ -206,8 +206,8 @@ pub fn play(
             }
         })?;
 
-    // Exit code 4 means user quit via signal / Ctrl+C, which is not an error.
-    if status.success() || status.code() == Some(4) {
+    // Exit code 4 or direct SIGINT means user interrupted playback, not an error.
+    if status.success() || is_user_interrupt(&status) {
         return Ok(());
     }
 
@@ -216,6 +216,20 @@ pub fn play(
         code: status.code(),
         missing_deno_for_youtube,
     })
+}
+
+fn is_user_interrupt(status: &std::process::ExitStatus) -> bool {
+    if status.code() == Some(4) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if status.signal() == Some(2) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_kitty_capable(env: &TermEnv) -> bool {

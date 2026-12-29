@@ -1,8 +1,15 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use scraper::{ElementRef, Html, Node, Selector};
 use url::Url;
 
-use crate::engine::{Block, Engine, EngineError, Page, Span};
-use crate::net::{HttpClient, resolve_http_url};
+use crate::engine::{
+    Block, Engine, EngineError, Field, FieldKind, Form, FormEnctype, FormMethod, FormRequest, Page,
+    SelectOption, Span,
+};
+use crate::net::{CookieJar, HttpClient, resolve_http_url};
 use crate::sanitize::{sanitize_inline, sanitize_text};
 
 const EMPTY_PAGE_MESSAGE: &str =
@@ -13,15 +20,35 @@ pub struct StaticHtml {
 }
 
 impl StaticHtml {
+    #[cfg(test)]
     pub fn new() -> Result<Self, EngineError> {
         let client = HttpClient::new()?;
         Ok(Self { client })
+    }
+
+    pub fn with_cookies(cookies: Arc<CookieJar>) -> Result<Self, EngineError> {
+        let client = HttpClient::with_cookies(cookies)?;
+        Ok(Self { client })
+    }
+
+    pub fn save_cookies(&self, path: &Path) -> Result<(), EngineError> {
+        self.client.cookies().save(path)?;
+        Ok(())
     }
 }
 
 impl Engine for StaticHtml {
     fn load(&self, url: &Url) -> Result<Page, EngineError> {
         let response = self.client.fetch(url)?;
+        if response.content_type == "text/plain" {
+            Ok(parse_plain_text(&response.body, &response.final_url))
+        } else {
+            Ok(parse_html(&response.body, &response.final_url))
+        }
+    }
+
+    fn submit(&self, request: &FormRequest) -> Result<Page, EngineError> {
+        let response = self.client.submit(request)?;
         if response.content_type == "text/plain" {
             Ok(parse_plain_text(&response.body, &response.final_url))
         } else {
@@ -45,6 +72,7 @@ pub fn parse_plain_text(body: &str, page_url: &Url) -> Page {
         url: page_url.clone(),
         title,
         blocks,
+        forms: Vec::new(),
     }
 }
 
@@ -52,9 +80,10 @@ pub fn parse_html(html: &str, page_url: &Url) -> Page {
     let document = Html::parse_document(html);
     let title = extract_title(&document).unwrap_or_else(|| sanitize_inline(page_url.as_str()));
     let base_url = extract_base_url(&document, page_url);
+    let labels_by_for = collect_labels_by_for(&document);
 
     let start_el = find_body(&document).unwrap_or_else(|| document.root_element());
-    let mut walker = DomWalker::new(base_url);
+    let mut walker = DomWalker::new(base_url, page_url.clone(), labels_by_for);
     walker.walk(start_el);
 
     let mut blocks = walker.blocks;
@@ -68,6 +97,7 @@ pub fn parse_html(html: &str, page_url: &Url) -> Page {
         url: page_url.clone(),
         title,
         blocks,
+        forms: walker.forms,
     }
 }
 
@@ -92,6 +122,29 @@ fn extract_base_url(document: &Html, page_url: &Url) -> Url {
         }
     }
     page_url.clone()
+}
+
+fn collect_labels_by_for(document: &Html) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(selector) = Selector::parse("label[for]") else {
+        return map;
+    };
+    for el in document.select(&selector) {
+        if let Some(target_id) = el.value().attr("for") {
+            let key = target_id.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let raw: String = el.text().collect();
+            let text = collapse_whitespace(&sanitize_inline(&raw))
+                .trim()
+                .to_string();
+            if !text.is_empty() {
+                map.entry(key.to_string()).or_insert(text);
+            }
+        }
+    }
+    map
 }
 
 fn find_body(document: &Html) -> Option<ElementRef<'_>> {
@@ -119,6 +172,12 @@ enum ExitAction {
     Pre,
     Link,
     TableRow,
+    Form,
+    DisabledFieldset,
+    TextArea,
+    Select,
+    OptionItem,
+    ButtonSubmit,
 }
 
 struct ActiveLink {
@@ -133,9 +192,38 @@ struct TableRowState {
     pending_sep: bool,
 }
 
+struct SelectCapture {
+    form_idx: usize,
+    field_idx: usize,
+    options: Vec<SelectOption>,
+    selected_value: Option<String>,
+    current_option: Option<OptionCapture>,
+}
+
+struct OptionCapture {
+    value_attr: Option<String>,
+    selected: bool,
+    disabled: bool,
+    text: String,
+}
+
+struct ButtonCapture {
+    form_idx: usize,
+    field_idx: usize,
+    text: String,
+}
+
 struct DomWalker {
     base_url: Url,
+    page_url: Url,
+    labels_by_for: HashMap<String, String>,
     blocks: Vec<Block>,
+    forms: Vec<Form>,
+    active_form: Option<usize>,
+    disabled_fieldset_depth: usize,
+    textarea_capture: Option<(usize, usize, String)>,
+    select_capture: Option<SelectCapture>,
+    button_capture: Option<ButtonCapture>,
     inline_buf: Vec<Span>,
     link_stack: Vec<ActiveLink>,
     list_stack: Vec<ListKind>,
@@ -146,10 +234,18 @@ struct DomWalker {
 }
 
 impl DomWalker {
-    fn new(base_url: Url) -> Self {
+    fn new(base_url: Url, page_url: Url, labels_by_for: HashMap<String, String>) -> Self {
         Self {
             base_url,
+            page_url,
+            labels_by_for,
             blocks: Vec::new(),
+            forms: Vec::new(),
+            active_form: None,
+            disabled_fieldset_depth: 0,
+            textarea_capture: None,
+            select_capture: None,
+            button_capture: None,
             inline_buf: Vec::new(),
             link_stack: Vec::new(),
             list_stack: Vec::new(),
@@ -193,15 +289,348 @@ impl DomWalker {
         self.flush_inline_as_default();
     }
 
+    fn resolve_field_label(&self, el: &scraper::node::Element, fallback_name: &str) -> String {
+        if let Some(id) = el.attr("id")
+            && let Some(label) = self.labels_by_for.get(id.trim())
+        {
+            return label.clone();
+        }
+        for attr in ["aria-label", "placeholder", "title"] {
+            if let Some(raw) = el.attr(attr) {
+                let clean = sanitize_inline(raw).trim().to_string();
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+        }
+        sanitize_inline(fallback_name).trim().to_string()
+    }
+
+    fn is_disabled(&self, el: &scraper::node::Element) -> bool {
+        self.disabled_fieldset_depth > 0 || el.attr("disabled").is_some()
+    }
+
+    fn push_form_field(&mut self, form_idx: usize, field: Field, visible: bool) -> usize {
+        let field_idx = self.forms[form_idx].fields.len();
+        self.forms[form_idx].fields.push(field);
+        if visible {
+            self.flush_inline_as_default();
+            self.blocks.push(Block::Field {
+                form: form_idx,
+                field: field_idx,
+            });
+        }
+        field_idx
+    }
+
     fn enter_element(&mut self, tag: &str, el: &scraper::node::Element) -> Option<ExitAction> {
+        // Inside <select>, only handle <option>.
+        if let Some(ref mut sel) = self.select_capture {
+            if tag == "option" {
+                sel.current_option = Some(OptionCapture {
+                    value_attr: el.attr("value").map(sanitize_inline),
+                    selected: el.attr("selected").is_some(),
+                    disabled: el.attr("disabled").is_some(),
+                    text: String::new(),
+                });
+                return Some(ExitAction::OptionItem);
+            }
+            return None;
+        }
+
+        // Inside <textarea> or <button type="submit">, ignore inner tags (capture text only).
+        if self.textarea_capture.is_some() || self.button_capture.is_some() {
+            return None;
+        }
+
         match tag {
+            "form" => {
+                if self.table_row_stack.is_empty() {
+                    self.flush_inline_as_default();
+                } else {
+                    self.push_inline_space();
+                }
+                if self.active_form.is_none() {
+                    let action = match el.attr("action").map(str::trim) {
+                        Some(raw) if !raw.is_empty() => resolve_http_url(&self.base_url, raw),
+                        _ => Some(self.page_url.clone()),
+                    };
+                    if let Some(action) = action {
+                        let method = match el.attr("method").map(|m| m.trim().to_ascii_lowercase())
+                        {
+                            Some(ref m) if m == "post" => FormMethod::Post,
+                            _ => FormMethod::Get,
+                        };
+                        let enctype = match el
+                            .attr("enctype")
+                            .map(|e| e.trim().to_ascii_lowercase())
+                        {
+                            Some(ref e) if e == "multipart/form-data" => FormEnctype::Multipart,
+                            Some(ref e) if e == "text/plain" => FormEnctype::TextPlain,
+                            _ => FormEnctype::UrlEncoded,
+                        };
+                        let form_idx = self.forms.len();
+                        self.forms.push(Form {
+                            method,
+                            action,
+                            enctype,
+                            fields: Vec::new(),
+                        });
+                        self.active_form = Some(form_idx);
+                        return Some(ExitAction::Form);
+                    }
+                }
+                if self.table_row_stack.is_empty() {
+                    Some(ExitAction::FlushInline)
+                } else {
+                    Some(ExitAction::TableBlockSpace)
+                }
+            }
+            "fieldset" => {
+                if el.attr("disabled").is_some() {
+                    self.disabled_fieldset_depth += 1;
+                    Some(ExitAction::DisabledFieldset)
+                } else {
+                    None
+                }
+            }
+            "input" => {
+                let form_idx = self.active_form?;
+                let input_type = el
+                    .attr("type")
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "text".to_string());
+                let name = el
+                    .attr("name")
+                    .map(|s| sanitize_inline(s).trim().to_string())
+                    .unwrap_or_default();
+                let disabled = self.is_disabled(el);
+
+                match input_type.as_str() {
+                    "button" | "reset" => None,
+                    "hidden" => {
+                        let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label: String::new(),
+                                value,
+                                kind: FieldKind::Hidden,
+                                disabled,
+                            },
+                            false,
+                        );
+                        None
+                    }
+                    "password" => {
+                        let label = self.resolve_field_label(el, &name);
+                        let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label,
+                                value,
+                                kind: FieldKind::Password,
+                                disabled,
+                            },
+                            true,
+                        );
+                        None
+                    }
+                    "checkbox" => {
+                        let label = self.resolve_field_label(el, &name);
+                        let value = el
+                            .attr("value")
+                            .map(sanitize_inline)
+                            .unwrap_or_else(|| "on".to_string());
+                        let checked = el.attr("checked").is_some();
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label,
+                                value,
+                                kind: FieldKind::Checkbox { checked },
+                                disabled,
+                            },
+                            true,
+                        );
+                        None
+                    }
+                    "radio" => {
+                        let label = self.resolve_field_label(el, &name);
+                        let value = el
+                            .attr("value")
+                            .map(sanitize_inline)
+                            .unwrap_or_else(|| "on".to_string());
+                        let checked = el.attr("checked").is_some();
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label,
+                                value,
+                                kind: FieldKind::Radio { checked },
+                                disabled,
+                            },
+                            true,
+                        );
+                        None
+                    }
+                    "submit" | "image" => {
+                        let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
+                        let label = if !value.trim().is_empty() {
+                            value.trim().to_string()
+                        } else if let Some(alt) = el.attr("alt") {
+                            let clean = sanitize_inline(alt).trim().to_string();
+                            if clean.is_empty() {
+                                "Wyślij".to_string()
+                            } else {
+                                clean
+                            }
+                        } else {
+                            "Wyślij".to_string()
+                        };
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label,
+                                value,
+                                kind: FieldKind::Submit,
+                                disabled,
+                            },
+                            true,
+                        );
+                        None
+                    }
+                    "file" => {
+                        let label = self.resolve_field_label(el, &name);
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label,
+                                value: String::new(),
+                                kind: FieldKind::File,
+                                disabled,
+                            },
+                            true,
+                        );
+                        None
+                    }
+                    _ => {
+                        let label = self.resolve_field_label(el, &name);
+                        let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label,
+                                value,
+                                kind: FieldKind::Text,
+                                disabled,
+                            },
+                            true,
+                        );
+                        None
+                    }
+                }
+            }
+            "textarea" => {
+                let form_idx = self.active_form?;
+                let name = el
+                    .attr("name")
+                    .map(|s| sanitize_inline(s).trim().to_string())
+                    .unwrap_or_default();
+                let label = self.resolve_field_label(el, &name);
+                let disabled = self.is_disabled(el);
+                let field_idx = self.push_form_field(
+                    form_idx,
+                    Field {
+                        name,
+                        label,
+                        value: String::new(),
+                        kind: FieldKind::TextArea,
+                        disabled,
+                    },
+                    true,
+                );
+                self.textarea_capture = Some((form_idx, field_idx, String::new()));
+                Some(ExitAction::TextArea)
+            }
+            "select" => {
+                let form_idx = self.active_form?;
+                let name = el
+                    .attr("name")
+                    .map(|s| sanitize_inline(s).trim().to_string())
+                    .unwrap_or_default();
+                let label = self.resolve_field_label(el, &name);
+                let disabled = self.is_disabled(el);
+                let field_idx = self.push_form_field(
+                    form_idx,
+                    Field {
+                        name,
+                        label,
+                        value: String::new(),
+                        kind: FieldKind::Select {
+                            options: Vec::new(),
+                        },
+                        disabled,
+                    },
+                    true,
+                );
+                self.select_capture = Some(SelectCapture {
+                    form_idx,
+                    field_idx,
+                    options: Vec::new(),
+                    selected_value: None,
+                    current_option: None,
+                });
+                Some(ExitAction::Select)
+            }
+            "button" => {
+                let form_idx = self.active_form?;
+                let btn_type = el
+                    .attr("type")
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "submit".to_string());
+                if btn_type != "submit" {
+                    return None;
+                }
+                let name = el
+                    .attr("name")
+                    .map(|s| sanitize_inline(s).trim().to_string())
+                    .unwrap_or_default();
+                let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
+                let disabled = self.is_disabled(el);
+                let field_idx = self.push_form_field(
+                    form_idx,
+                    Field {
+                        name,
+                        label: "Wyślij".to_string(),
+                        value,
+                        kind: FieldKind::Submit,
+                        disabled,
+                    },
+                    true,
+                );
+                self.button_capture = Some(ButtonCapture {
+                    form_idx,
+                    field_idx,
+                    text: String::new(),
+                });
+                Some(ExitAction::ButtonSubmit)
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.flush_inline_as_default();
                 let level = tag.as_bytes()[1] - b'0';
                 Some(ExitAction::Heading(level))
             }
             "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "nav"
-            | "aside" | "blockquote" | "figcaption" | "dt" | "dd" | "address" | "form" => {
+            | "aside" | "blockquote" | "figcaption" | "dt" | "dd" | "address" => {
                 if self.table_row_stack.is_empty() {
                     self.flush_inline_as_default();
                     Some(ExitAction::FlushInline)
@@ -314,6 +743,55 @@ impl DomWalker {
         match action {
             ExitAction::FlushInline => self.flush_inline_as_default(),
             ExitAction::TableBlockSpace => self.push_inline_space(),
+            ExitAction::Form => {
+                if self.table_row_stack.is_empty() {
+                    self.flush_inline_as_default();
+                } else {
+                    self.push_inline_space();
+                }
+                self.active_form = None;
+            }
+            ExitAction::DisabledFieldset => {
+                self.disabled_fieldset_depth = self.disabled_fieldset_depth.saturating_sub(1);
+            }
+            ExitAction::TextArea => {
+                if let Some((form_idx, field_idx, raw)) = self.textarea_capture.take() {
+                    self.forms[form_idx].fields[field_idx].value = sanitize_text(&raw);
+                }
+            }
+            ExitAction::OptionItem => {
+                if let Some(ref mut sel) = self.select_capture
+                    && let Some(opt) = sel.current_option.take()
+                {
+                    let label = collapse_whitespace(&sanitize_inline(&opt.text))
+                        .trim()
+                        .to_string();
+                    let value = opt.value_attr.unwrap_or_else(|| label.clone());
+                    if !opt.disabled && (opt.selected || sel.selected_value.is_none()) {
+                        sel.selected_value = Some(value.clone());
+                    }
+                    sel.options.push(SelectOption { value, label });
+                }
+            }
+            ExitAction::Select => {
+                if let Some(sel) = self.select_capture.take() {
+                    let field = &mut self.forms[sel.form_idx].fields[sel.field_idx];
+                    field.value = sel.selected_value.unwrap_or_default();
+                    field.kind = FieldKind::Select {
+                        options: sel.options,
+                    };
+                }
+            }
+            ExitAction::ButtonSubmit => {
+                if let Some(btn) = self.button_capture.take() {
+                    let label = collapse_whitespace(&sanitize_inline(&btn.text))
+                        .trim()
+                        .to_string();
+                    if !label.is_empty() {
+                        self.forms[btn.form_idx].fields[btn.field_idx].label = label;
+                    }
+                }
+            }
             ExitAction::Heading(level) => {
                 let spans = self.take_trimmed_spans();
                 if !spans.is_empty() {
@@ -366,6 +844,20 @@ impl DomWalker {
     }
 
     fn push_text(&mut self, raw: &str) {
+        if let Some((_, _, ref mut buf)) = self.textarea_capture {
+            buf.push_str(raw);
+            return;
+        }
+        if let Some(ref mut sel) = self.select_capture {
+            if let Some(ref mut opt) = sel.current_option {
+                opt.text.push_str(raw);
+            }
+            return;
+        }
+        if let Some(ref mut btn) = self.button_capture {
+            btn.text.push_str(raw);
+            return;
+        }
         if self.pre_depth > 0 {
             self.pre_buf.push_str(raw);
             return;
@@ -533,7 +1025,7 @@ fn should_skip_element(tag: &str, el: &scraper::node::Element) -> bool {
     }
     matches!(
         tag,
-        "head" | "script" | "style" | "noscript" | "template" | "svg"
+        "head" | "title" | "script" | "style" | "noscript" | "template" | "svg"
     )
 }
 
@@ -634,6 +1126,76 @@ mod tests {
                     url: Url::parse("https://example.com/img/logo.png").unwrap(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn skips_title_element_placed_inside_body() {
+        let html = "<html><head></head><body><header><title>http://info.cern.ch</title></header><h1>First</h1></body></html>";
+        let page = parse_html(html, &base_url());
+        assert_eq!(page.title, "http://info.cern.ch");
+        assert_eq!(
+            page.blocks,
+            vec![Block::Heading {
+                level: 1,
+                spans: vec![Span::Text("First".to_string())],
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_forms_fields_labels_select_textarea_and_hidden() {
+        let html = r#"
+        <html><body>
+          <form method="POST" action="/login">
+            <input type="hidden" name="csrf" value="tok123">
+            <label for="u">Użytkownik</label>
+            <input id="u" type="text" name="user" value="alice">
+            <label for="p">Hasło</label>
+            <input id="p" type="password" name="pass" value="secret">
+            <input type="checkbox" name="rem" checked>
+            <input type="radio" name="role" value="admin" checked>
+            <select name="lang">
+              <option value="en">English</option>
+              <option value="pl" selected>Polski</option>
+            </select>
+            <textarea name="bio">Witaj</textarea>
+            <button type="submit" name="go" value="1">Zaloguj</button>
+          </form>
+        </body></html>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        assert_eq!(page.forms.len(), 1);
+        let form = &page.forms[0];
+        assert_eq!(form.method, FormMethod::Post);
+        assert_eq!(form.action.as_str(), "https://example.com/login");
+        assert_eq!(form.fields.len(), 8);
+
+        assert_eq!(form.fields[0].kind, FieldKind::Hidden);
+        assert_eq!(form.fields[0].value, "tok123");
+        assert_eq!(form.fields[1].label, "Użytkownik");
+        assert_eq!(form.fields[2].kind, FieldKind::Password);
+        assert_eq!(form.fields[3].kind, FieldKind::Checkbox { checked: true });
+        assert_eq!(form.fields[4].kind, FieldKind::Radio { checked: true });
+        assert_eq!(form.fields[5].value, "pl");
+        assert_eq!(form.fields[6].kind, FieldKind::TextArea);
+        assert_eq!(form.fields[6].value, "Witaj");
+        assert_eq!(form.fields[7].kind, FieldKind::Submit);
+        assert_eq!(form.fields[7].label, "Zaloguj");
+
+        // Hidden field (index 0) must NOT produce a visible Block::Field.
+        let field_blocks: Vec<(usize, usize)> = page
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Field { form, field } => Some((*form, *field)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            field_blocks,
+            vec![(0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7)]
         );
     }
 
