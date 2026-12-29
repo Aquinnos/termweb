@@ -129,7 +129,7 @@ fn main() -> ExitCode {
     };
     let firefox_engine = Arc::new(FirefoxEngine::new());
 
-    let terminate_flag = register_termination_signals();
+    let signals = register_termination_signals();
 
     let mut app = App::with_engines(
         static_engine,
@@ -142,7 +142,7 @@ fn main() -> ExitCode {
 
     // ratatui::init() installs a panic hook that calls ratatui::restore().
     let mut terminal = ratatui::init();
-    let run_result = run_loop(&mut terminal, &mut app, video_mode, &term_env, &terminate_flag);
+    let run_result = run_loop(&mut terminal, &mut app, video_mode, &term_env, &signals);
     ratatui::restore();
     firefox_engine.shutdown();
 
@@ -159,10 +159,10 @@ fn run_loop(
     app: &mut App,
     video_mode: VideoMode,
     term_env: &TermEnv,
-    terminate_flag: &AtomicBool,
+    signals: &Signals,
 ) -> io::Result<()> {
     loop {
-        if terminate_flag.load(Ordering::Relaxed) {
+        if signals.terminate.load(Ordering::Relaxed) || signals.interrupt.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -175,7 +175,7 @@ fn run_loop(
                 pending.kind,
                 video_mode,
                 term_env,
-                terminate_flag,
+                &signals.interrupt,
             )?;
             app.finish_play(&pending.url, play_result);
         }
@@ -200,7 +200,7 @@ fn play_with_suspended_tui(
     kind: MediaKind,
     mode: VideoMode,
     env: &TermEnv,
-    terminate_flag: &AtomicBool,
+    interrupt: &AtomicBool,
 ) -> io::Result<Result<(), MediaError>> {
     let mut stdout = io::stdout();
     disable_raw_mode()?;
@@ -208,7 +208,7 @@ fn play_with_suspended_tui(
 
     let play_result = run_with_caught_sigint(|| media::play(url, kind, mode, env));
     // Ctrl+C while mpv owns the terminal stops mpv, not termweb.
-    terminate_flag.store(false, Ordering::Relaxed);
+    interrupt.store(false, Ordering::Relaxed);
 
     execute!(stdout, EnterAlternateScreen)?;
     enable_raw_mode()?;
@@ -222,17 +222,28 @@ fn play_with_suspended_tui(
     Ok(play_result)
 }
 
+/// SIGINT is kept apart so that Ctrl+C aimed at mpv can be discarded without
+/// also dropping a termination request received during playback.
+#[derive(Default)]
+struct Signals {
+    terminate: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+}
+
 #[cfg(unix)]
-fn register_termination_signals() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&flag));
-    flag
+fn register_termination_signals() -> Signals {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+    let signals = Signals::default();
+    let _ = signal_hook::flag::register(SIGTERM, Arc::clone(&signals.terminate));
+    let _ = signal_hook::flag::register(SIGHUP, Arc::clone(&signals.terminate));
+    let _ = signal_hook::flag::register(SIGINT, Arc::clone(&signals.interrupt));
+    signals
 }
 
 #[cfg(not(unix))]
-fn register_termination_signals() -> Arc<AtomicBool> {
-    Arc::new(AtomicBool::new(false))
+fn register_termination_signals() -> Signals {
+    Signals::default()
 }
 
 /// Catches SIGINT in termweb for the duration of `f` using a custom signal
