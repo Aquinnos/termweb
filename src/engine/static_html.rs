@@ -1,0 +1,819 @@
+use scraper::{ElementRef, Html, Node, Selector};
+use url::Url;
+
+use crate::engine::{Block, Engine, EngineError, Page, Span};
+use crate::net::{HttpClient, resolve_http_url};
+use crate::sanitize::{sanitize_inline, sanitize_text};
+
+const EMPTY_PAGE_MESSAGE: &str =
+    "Nie znaleziono treści do wyświetlenia. Strona może wymagać JavaScriptu.";
+
+pub struct StaticHtml {
+    client: HttpClient,
+}
+
+impl StaticHtml {
+    pub fn new() -> Result<Self, EngineError> {
+        let client = HttpClient::new()?;
+        Ok(Self { client })
+    }
+}
+
+impl Engine for StaticHtml {
+    fn load(&self, url: &Url) -> Result<Page, EngineError> {
+        let response = self.client.fetch(url)?;
+        if response.content_type == "text/plain" {
+            Ok(parse_plain_text(&response.body, &response.final_url))
+        } else {
+            Ok(parse_html(&response.body, &response.final_url))
+        }
+    }
+}
+
+pub fn parse_plain_text(body: &str, page_url: &Url) -> Page {
+    let title = sanitize_inline(page_url.as_str());
+    let clean = sanitize_text(body);
+    let blocks = if clean.trim().is_empty() {
+        vec![Block::Paragraph(vec![Span::Text(
+            EMPTY_PAGE_MESSAGE.to_string(),
+        )])]
+    } else {
+        vec![Block::Preformatted(clean)]
+    };
+
+    Page {
+        url: page_url.clone(),
+        title,
+        blocks,
+    }
+}
+
+pub fn parse_html(html: &str, page_url: &Url) -> Page {
+    let document = Html::parse_document(html);
+    let title = extract_title(&document).unwrap_or_else(|| sanitize_inline(page_url.as_str()));
+    let base_url = extract_base_url(&document, page_url);
+
+    let start_el = find_body(&document).unwrap_or_else(|| document.root_element());
+    let mut walker = DomWalker::new(base_url);
+    walker.walk(start_el);
+
+    let mut blocks = walker.blocks;
+    if blocks.is_empty() {
+        blocks.push(Block::Paragraph(vec![Span::Text(
+            EMPTY_PAGE_MESSAGE.to_string(),
+        )]));
+    }
+
+    Page {
+        url: page_url.clone(),
+        title,
+        blocks,
+    }
+}
+
+fn extract_title(document: &Html) -> Option<String> {
+    let selector = Selector::parse("title").ok()?;
+    let el = document.select(&selector).next()?;
+    let raw: String = el.text().collect();
+    let collapsed = collapse_whitespace(&sanitize_inline(&raw));
+    let trimmed = collapsed.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn extract_base_url(document: &Html, page_url: &Url) -> Url {
+    let Ok(selector) = Selector::parse("base[href]") else {
+        return page_url.clone();
+    };
+    for el in document.select(&selector) {
+        if let Some(href) = el.value().attr("href")
+            && let Some(resolved) = resolve_http_url(page_url, href)
+        {
+            return resolved;
+        }
+    }
+    page_url.clone()
+}
+
+fn find_body(document: &Html) -> Option<ElementRef<'_>> {
+    let selector = Selector::parse("body").ok()?;
+    document.select(&selector).next()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ListKind {
+    Unordered,
+    Ordered(usize),
+}
+
+enum WalkStep<N> {
+    Enter(N),
+    Exit(ExitAction),
+}
+
+enum ExitAction {
+    FlushInline,
+    TableBlockSpace,
+    Heading(u8),
+    List,
+    ListItem,
+    Pre,
+    Link,
+    TableRow,
+}
+
+struct ActiveLink {
+    url: Option<Url>,
+    has_text: bool,
+    image_alts: Vec<String>,
+}
+
+#[derive(Default)]
+struct TableRowState {
+    has_cell_content: bool,
+    pending_sep: bool,
+}
+
+struct DomWalker {
+    base_url: Url,
+    blocks: Vec<Block>,
+    inline_buf: Vec<Span>,
+    link_stack: Vec<ActiveLink>,
+    list_stack: Vec<ListKind>,
+    pending_list_item: Option<(u8, String)>,
+    pre_depth: usize,
+    pre_buf: String,
+    table_row_stack: Vec<TableRowState>,
+}
+
+impl DomWalker {
+    fn new(base_url: Url) -> Self {
+        Self {
+            base_url,
+            blocks: Vec::new(),
+            inline_buf: Vec::new(),
+            link_stack: Vec::new(),
+            list_stack: Vec::new(),
+            pending_list_item: None,
+            pre_depth: 0,
+            pre_buf: String::new(),
+            table_row_stack: Vec::new(),
+        }
+    }
+
+    /// Strictly iterative DFS over the DOM tree so arbitrarily deep nesting cannot overflow the stack.
+    fn walk(&mut self, root: ElementRef<'_>) {
+        let mut stack = vec![WalkStep::Enter(*root)];
+
+        while let Some(step) = stack.pop() {
+            match step {
+                WalkStep::Enter(node_ref) => match node_ref.value() {
+                    Node::Text(text) => self.push_text(text),
+                    Node::Element(el) => {
+                        let tag = el.name().to_ascii_lowercase();
+                        if should_skip_element(&tag, el) {
+                            continue;
+                        }
+
+                        if let Some(action) = self.enter_element(&tag, el) {
+                            stack.push(WalkStep::Exit(action));
+                        }
+
+                        // Push children in reverse so leftmost child is processed first.
+                        let children: Vec<_> = node_ref.children().collect();
+                        for child in children.into_iter().rev() {
+                            stack.push(WalkStep::Enter(child));
+                        }
+                    }
+                    _ => {}
+                },
+                WalkStep::Exit(action) => self.exit_element(action),
+            }
+        }
+
+        self.flush_inline_as_default();
+    }
+
+    fn enter_element(&mut self, tag: &str, el: &scraper::node::Element) -> Option<ExitAction> {
+        match tag {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.flush_inline_as_default();
+                let level = tag.as_bytes()[1] - b'0';
+                Some(ExitAction::Heading(level))
+            }
+            "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "nav"
+            | "aside" | "blockquote" | "figcaption" | "dt" | "dd" | "address" | "form" => {
+                if self.table_row_stack.is_empty() {
+                    self.flush_inline_as_default();
+                    Some(ExitAction::FlushInline)
+                } else {
+                    self.push_inline_space();
+                    Some(ExitAction::TableBlockSpace)
+                }
+            }
+            "ul" => {
+                self.flush_inline_as_default();
+                self.list_stack.push(ListKind::Unordered);
+                Some(ExitAction::List)
+            }
+            "ol" => {
+                self.flush_inline_as_default();
+                let start = el
+                    .attr("start")
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(1);
+                self.list_stack.push(ListKind::Ordered(start));
+                Some(ExitAction::List)
+            }
+            "li" => {
+                self.flush_inline_as_default();
+                let depth = self.list_stack.len().saturating_sub(1) as u8;
+                let marker = match self.list_stack.last_mut() {
+                    Some(ListKind::Ordered(next)) => {
+                        let current = *next;
+                        *next = next.saturating_add(1);
+                        format!("{current}.")
+                    }
+                    _ => "•".to_string(),
+                };
+                self.pending_list_item = Some((depth, marker));
+                Some(ExitAction::ListItem)
+            }
+            "pre" => {
+                self.flush_inline_as_default();
+                self.pre_depth += 1;
+                Some(ExitAction::Pre)
+            }
+            "br" => {
+                if self.pre_depth > 0 {
+                    self.pre_buf.push('\n');
+                } else if self.table_row_stack.is_empty() {
+                    self.flush_inline_as_default();
+                } else {
+                    self.push_inline_space();
+                }
+                None
+            }
+            "hr" => {
+                self.flush_inline_as_default();
+                self.blocks.push(Block::Rule);
+                None
+            }
+            "img" => {
+                if let Some(src) = el.attr("src")
+                    && let Some(url) = resolve_http_url(&self.base_url, src)
+                {
+                    self.flush_inline_as_default();
+                    let alt = el
+                        .attr("alt")
+                        .map(sanitize_inline)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if let Some(active) = self.link_stack.iter_mut().rev().find(|l| l.url.is_some())
+                    {
+                        active.image_alts.push(alt.clone());
+                    }
+                    self.blocks.push(Block::Image { alt, url });
+                } else if let Some(alt) = el.attr("alt") {
+                    let clean = sanitize_inline(alt);
+                    if !clean.trim().is_empty() {
+                        self.push_inline_text(&clean);
+                    }
+                }
+                None
+            }
+            "a" => {
+                let url = el
+                    .attr("href")
+                    .and_then(|href| resolve_http_url(&self.base_url, href));
+                self.link_stack.push(ActiveLink {
+                    url,
+                    has_text: false,
+                    image_alts: Vec::new(),
+                });
+                Some(ExitAction::Link)
+            }
+            "tr" => {
+                self.flush_inline_as_default();
+                self.table_row_stack.push(TableRowState::default());
+                Some(ExitAction::TableRow)
+            }
+            "td" | "th" => {
+                if let Some(row) = self.table_row_stack.last_mut()
+                    && row.has_cell_content
+                {
+                    row.pending_sep = true;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn exit_element(&mut self, action: ExitAction) {
+        match action {
+            ExitAction::FlushInline => self.flush_inline_as_default(),
+            ExitAction::TableBlockSpace => self.push_inline_space(),
+            ExitAction::Heading(level) => {
+                let spans = self.take_trimmed_spans();
+                if !spans.is_empty() {
+                    self.blocks.push(Block::Heading { level, spans });
+                }
+            }
+            ExitAction::List => {
+                self.flush_inline_as_default();
+                self.list_stack.pop();
+            }
+            ExitAction::ListItem => {
+                self.flush_inline_as_default();
+                self.pending_list_item = None;
+            }
+            ExitAction::Pre => {
+                self.pre_depth = self.pre_depth.saturating_sub(1);
+                if self.pre_depth == 0 {
+                    let text = sanitize_text(&std::mem::take(&mut self.pre_buf));
+                    if !text.trim().is_empty() {
+                        self.blocks.push(Block::Preformatted(text));
+                    }
+                }
+            }
+            ExitAction::Link => {
+                if let Some(link) = self.link_stack.pop()
+                    && let Some(url) = link.url
+                    && !link.has_text
+                    && !link.image_alts.is_empty()
+                {
+                    let label = link
+                        .image_alts
+                        .into_iter()
+                        .find(|a| !a.is_empty())
+                        .unwrap_or_else(|| "link".to_string());
+                    self.flush_pending_table_sep();
+                    self.inline_buf.push(Span::Link { text: label, url });
+                    if let Some(row) = self.table_row_stack.last_mut() {
+                        row.has_cell_content = true;
+                    }
+                }
+            }
+            ExitAction::TableRow => {
+                self.table_row_stack.pop();
+                let spans = self.take_trimmed_spans();
+                if !spans.is_empty() {
+                    self.blocks.push(Block::Paragraph(spans));
+                }
+            }
+        }
+    }
+
+    fn push_text(&mut self, raw: &str) {
+        if self.pre_depth > 0 {
+            self.pre_buf.push_str(raw);
+            return;
+        }
+        let clean = sanitize_inline(raw);
+        let collapsed = collapse_whitespace(&clean);
+        self.push_inline_text(&collapsed);
+    }
+
+    fn has_pending_table_sep(&self) -> bool {
+        self.table_row_stack.last().is_some_and(|r| r.pending_sep)
+    }
+
+    fn flush_pending_table_sep(&mut self) {
+        if let Some(row) = self.table_row_stack.last_mut()
+            && row.pending_sep
+        {
+            row.pending_sep = false;
+            if !self.inline_buf.is_empty() {
+                self.push_separator(" | ");
+            }
+        }
+    }
+
+    fn push_inline_space(&mut self) {
+        if self.inline_buf.is_empty() || self.ends_with_space() || self.has_pending_table_sep() {
+            return;
+        }
+        if let Some(Span::Text(existing)) = self.inline_buf.last_mut() {
+            existing.push(' ');
+        } else {
+            self.inline_buf.push(Span::Text(" ".to_string()));
+        }
+    }
+
+    fn push_inline_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+
+        let has_non_space = !text.trim().is_empty();
+        if !has_non_space && self.has_pending_table_sep() {
+            // Do not let whitespace-only table cells trigger a column separator.
+            return;
+        }
+
+        if has_non_space {
+            self.flush_pending_table_sep();
+        }
+
+        // Avoid leading whitespace at the beginning of a block or double spaces across spans.
+        let text = if self.inline_buf.is_empty() {
+            text.trim_start()
+        } else if self.ends_with_space() && text.starts_with(' ') {
+            &text[1..]
+        } else {
+            text
+        };
+
+        if text.is_empty() {
+            return;
+        }
+
+        if has_non_space {
+            if let Some(row) = self.table_row_stack.last_mut() {
+                row.has_cell_content = true;
+            }
+            if let Some(active) = self.link_stack.iter_mut().rev().find(|l| l.url.is_some()) {
+                active.has_text = true;
+            }
+        }
+
+        let active_link = self
+            .link_stack
+            .iter()
+            .rev()
+            .find_map(|l| l.url.as_ref())
+            .cloned();
+        match active_link {
+            Some(url) => {
+                if let Some(Span::Link {
+                    text: existing,
+                    url: existing_url,
+                }) = self.inline_buf.last_mut()
+                    && existing_url == &url
+                {
+                    existing.push_str(text);
+                    return;
+                }
+                self.inline_buf.push(Span::Link {
+                    text: text.to_string(),
+                    url,
+                });
+            }
+            None => {
+                if let Some(Span::Text(existing)) = self.inline_buf.last_mut() {
+                    existing.push_str(text);
+                    return;
+                }
+                self.inline_buf.push(Span::Text(text.to_string()));
+            }
+        }
+    }
+
+    fn push_separator(&mut self, sep: &str) {
+        self.trim_trailing_space();
+        if let Some(Span::Text(existing)) = self.inline_buf.last_mut() {
+            existing.push_str(sep);
+        } else {
+            self.inline_buf.push(Span::Text(sep.to_string()));
+        }
+    }
+
+    fn ends_with_space(&self) -> bool {
+        match self.inline_buf.last() {
+            Some(Span::Text(t)) | Some(Span::Link { text: t, .. }) => t.ends_with(' '),
+            None => false,
+        }
+    }
+
+    fn trim_trailing_space(&mut self) {
+        while let Some(last) = self.inline_buf.last_mut() {
+            let text = match last {
+                Span::Text(t) | Span::Link { text: t, .. } => t,
+            };
+            let trimmed_len = text.trim_end().len();
+            text.truncate(trimmed_len);
+            if text.is_empty() {
+                self.inline_buf.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take_trimmed_spans(&mut self) -> Vec<Span> {
+        self.trim_trailing_space();
+        if let Some(row) = self.table_row_stack.last_mut() {
+            row.has_cell_content = false;
+            row.pending_sep = false;
+        }
+        std::mem::take(&mut self.inline_buf)
+    }
+
+    fn flush_inline_as_default(&mut self) {
+        let spans = self.take_trimmed_spans();
+        if spans.is_empty() {
+            return;
+        }
+        if let Some((depth, marker)) = self.pending_list_item.take() {
+            self.blocks.push(Block::ListItem {
+                depth,
+                marker,
+                spans,
+            });
+        } else {
+            self.blocks.push(Block::Paragraph(spans));
+        }
+    }
+}
+
+fn should_skip_element(tag: &str, el: &scraper::node::Element) -> bool {
+    if el.attr("hidden").is_some() {
+        return true;
+    }
+    matches!(
+        tag,
+        "head" | "script" | "style" | "noscript" | "template" | "svg"
+    )
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_url() -> Url {
+        Url::parse("https://example.com/dir/page.html").unwrap()
+    }
+
+    #[test]
+    fn parses_headings_paragraphs_lists_pre_hr_images_and_skips_hidden() {
+        let html = r#"
+        <!doctype html>
+        <html>
+          <head>
+            <title>  Moja   Strona  </title>
+            <style>body { color: red; }</style>
+            <script>alert('xss')</script>
+          </head>
+          <body>
+            <h1>Nagłówek</h1>
+            <p>Akapit z <a href="sub.html">linkiem</a> i <a href="javascript:evil()">złym</a>.</p>
+            <div hidden>Ukryty tekst</div>
+            <svg><text>SVG</text></svg>
+            <noscript>Brak JS</noscript>
+            <template><p>Szablon</p></template>
+            <ol>
+              <li>Pierwszy
+                <ul>
+                  <li>Podpunkt</li>
+                </ul>
+              </li>
+              <li>Drugi</li>
+            </ol>
+            <hr>
+            <pre>  linia 1
+  linia 2</pre>
+            <img src="/img/logo.png" alt="Logo">
+          </body>
+        </html>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        assert_eq!(page.title, "Moja Strona");
+        assert_eq!(
+            page.blocks,
+            vec![
+                Block::Heading {
+                    level: 1,
+                    spans: vec![Span::Text("Nagłówek".to_string())],
+                },
+                Block::Paragraph(vec![
+                    Span::Text("Akapit z ".to_string()),
+                    Span::Link {
+                        text: "linkiem".to_string(),
+                        url: Url::parse("https://example.com/dir/sub.html").unwrap(),
+                    },
+                    Span::Text(" i złym.".to_string()),
+                ]),
+                Block::ListItem {
+                    depth: 0,
+                    marker: "1.".to_string(),
+                    spans: vec![Span::Text("Pierwszy".to_string())],
+                },
+                Block::ListItem {
+                    depth: 1,
+                    marker: "•".to_string(),
+                    spans: vec![Span::Text("Podpunkt".to_string())],
+                },
+                Block::ListItem {
+                    depth: 0,
+                    marker: "2.".to_string(),
+                    spans: vec![Span::Text("Drugi".to_string())],
+                },
+                Block::Rule,
+                Block::Preformatted("  linia 1\n  linia 2".to_string()),
+                Block::Image {
+                    alt: "Logo".to_string(),
+                    url: Url::parse("https://example.com/img/logo.png").unwrap(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_links_with_base_href_and_unwraps_ddg() {
+        let html = r#"
+        <html>
+          <head><base href="https://cdn.example.org/docs/"></head>
+          <body>
+            <p><a href="guide.html">Guide</a></p>
+            <p><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2F">Rust</a></p>
+          </body>
+        </html>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        assert_eq!(
+            page.blocks,
+            vec![
+                Block::Paragraph(vec![Span::Link {
+                    text: "Guide".to_string(),
+                    url: Url::parse("https://cdn.example.org/docs/guide.html").unwrap(),
+                }]),
+                Block::Paragraph(vec![Span::Link {
+                    text: "Rust".to_string(),
+                    url: Url::parse("https://rust-lang.org/").unwrap(),
+                }]),
+            ]
+        );
+    }
+
+    #[test]
+    fn renders_table_rows_as_separate_blocks() {
+        let html = r#"
+        <table>
+          <tr><td>1.</td><td><a href="https://news.ycombinator.com">HN</a></td></tr>
+          <tr><td>2.</td><td>Second item</td></tr>
+        </table>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        assert_eq!(page.blocks.len(), 2);
+        assert_eq!(
+            page.blocks[0],
+            Block::Paragraph(vec![
+                Span::Text("1. | ".to_string()),
+                Span::Link {
+                    text: "HN".to_string(),
+                    url: Url::parse("https://news.ycombinator.com/").unwrap(),
+                },
+            ])
+        );
+        assert_eq!(
+            page.blocks[1],
+            Block::Paragraph(vec![Span::Text("2. | Second item".to_string())])
+        );
+    }
+
+    #[test]
+    fn preserves_image_and_adds_link_when_anchor_wraps_only_image() {
+        let html = r#"
+        <body>
+          <p><a href="https://news.ycombinator.com"><img src="/y18.svg" alt=""></a></p>
+          <p><a href="/wiki/File:Cat.jpg"><img src="/cat.jpg" alt="Kot"></a></p>
+          <p><a href="/article">Tekst <img src="/icon.png" alt="ikona"></a></p>
+        </body>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        assert_eq!(
+            page.blocks,
+            vec![
+                Block::Image {
+                    alt: String::new(),
+                    url: Url::parse("https://example.com/y18.svg").unwrap(),
+                },
+                Block::Paragraph(vec![Span::Link {
+                    text: "link".to_string(),
+                    url: Url::parse("https://news.ycombinator.com/").unwrap(),
+                }]),
+                Block::Image {
+                    alt: "Kot".to_string(),
+                    url: Url::parse("https://example.com/cat.jpg").unwrap(),
+                },
+                Block::Paragraph(vec![Span::Link {
+                    text: "Kot".to_string(),
+                    url: Url::parse("https://example.com/wiki/File:Cat.jpg").unwrap(),
+                }]),
+                Block::Paragraph(vec![Span::Link {
+                    text: "Tekst".to_string(),
+                    url: Url::parse("https://example.com/article").unwrap(),
+                }]),
+                Block::Image {
+                    alt: "ikona".to_string(),
+                    url: Url::parse("https://example.com/icon.png").unwrap(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_table_separators_for_empty_cells() {
+        let html = r#"
+        <table>
+          <tr><td></td><td>1.</td><td></td><td>   </td><td>Tytuł</td><td></td></tr>
+        </table>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        assert_eq!(
+            page.blocks,
+            vec![Block::Paragraph(vec![Span::Text("1. | Tytuł".to_string())])]
+        );
+    }
+
+    #[test]
+    fn inserts_space_for_block_elements_inside_table_cells() {
+        let html = r#"
+        <table>
+          <tr>
+            <td><p>koniec.</p><p>Następne</p><div>trzecie</div>czwarte<br>piąte</td>
+          </tr>
+        </table>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        assert_eq!(
+            page.blocks,
+            vec![Block::Paragraph(vec![Span::Text(
+                "koniec. Następne trzecie czwarte piąte".to_string()
+            )])]
+        );
+    }
+
+    #[test]
+    fn empty_html_produces_js_hint() {
+        let page = parse_html("<html><body><script>boot()</script></body></html>", &base_url());
+        assert_eq!(
+            page.blocks,
+            vec![Block::Paragraph(vec![Span::Text(
+                EMPTY_PAGE_MESSAGE.to_string()
+            )])]
+        );
+    }
+
+    #[test]
+    fn plain_text_returns_preformatted() {
+        let page = parse_plain_text("hello\n\x1b[31mworld", &base_url());
+        assert_eq!(
+            page.blocks,
+            vec![Block::Preformatted("hello\n[31mworld".to_string())]
+        );
+    }
+
+    #[test]
+    fn deeply_nested_dom_does_not_overflow_stack() {
+        // Run on a small 512 KiB stack so any recursive DOM traversal would overflow immediately.
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let depth = 10_000;
+                let mut html = String::with_capacity(depth * 11 + 32);
+                html.push_str("<html><body>");
+                for _ in 0..depth {
+                    html.push_str("<div>");
+                }
+                html.push_str("ok");
+                for _ in 0..depth {
+                    html.push_str("</div>");
+                }
+                html.push_str("</body></html>");
+
+                parse_html(&html, &base_url())
+            })
+            .unwrap();
+
+        let page = handle.join().unwrap();
+        assert_eq!(
+            page.blocks,
+            vec![Block::Paragraph(vec![Span::Text("ok".to_string())])]
+        );
+    }
+}
