@@ -7,41 +7,94 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Mode};
 use crate::layout::{LaidOutLine, SearchMatch, SegmentStyle, Target, TargetKind};
+use crate::net::format_byte_size;
 use crate::sanitize::sanitize_inline;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.hit_map.tab_bar_y = None;
     app.hit_map.tab_ranges.clear();
 
-    if app.tab_count() > 1 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(3),
-                Constraint::Min(1),
-                Constraint::Length(1),
-            ])
-            .split(frame.area());
-
-        render_tab_bar(frame, app, chunks[0]);
-        render_address_bar(frame, app, chunks[1]);
-        render_content(frame, app, chunks[2]);
-        render_status_bar(frame, app, chunks[3]);
+    let show_suggestions = app.mode == Mode::EditingAddress
+        && !app.address_suggestions.is_empty()
+        && frame.area().height >= 8;
+    let suggestion_height = if show_suggestions {
+        let max_rows = frame.area().height.saturating_sub(7).min(5) as usize;
+        (app.address_suggestions.len().min(max_rows) as u16) + 2
     } else {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(1),
-                Constraint::Length(1),
-            ])
-            .split(frame.area());
+        0
+    };
 
-        render_address_bar(frame, app, chunks[0]);
-        render_content(frame, app, chunks[1]);
-        render_status_bar(frame, app, chunks[2]);
+    let mut constraints = Vec::with_capacity(5);
+    let has_tab_bar = app.tab_count() > 1;
+    if has_tab_bar {
+        constraints.push(Constraint::Length(1));
     }
+    constraints.push(Constraint::Length(3));
+    if show_suggestions {
+        constraints.push(Constraint::Length(suggestion_height));
+    }
+    constraints.push(Constraint::Min(1));
+    constraints.push(Constraint::Length(1));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(frame.area());
+
+    let mut idx = 0;
+    if has_tab_bar {
+        render_tab_bar(frame, app, chunks[idx]);
+        idx += 1;
+    }
+    render_address_bar(frame, app, chunks[idx]);
+    idx += 1;
+    if show_suggestions {
+        render_address_suggestions(frame, app, chunks[idx]);
+        idx += 1;
+    }
+    render_content(frame, app, chunks[idx]);
+    render_status_bar(frame, app, chunks[idx + 1]);
+}
+
+fn render_address_suggestions(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::Rect) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let max_rows = area.height.saturating_sub(2) as usize;
+
+    let lines: Vec<Line<'static>> = app
+        .address_suggestions
+        .iter()
+        .take(max_rows)
+        .enumerate()
+        .map(|(idx, item)| {
+            let tag = if item.is_bookmark { "[Z]" } else { "[H]" };
+            let raw = if item.title.is_empty() || item.title == item.url {
+                format!("{tag} {}", sanitize_inline(&item.url))
+            } else {
+                format!(
+                    "{tag} {} — {}",
+                    sanitize_inline(&item.url),
+                    sanitize_inline(&item.title)
+                )
+            };
+            let fitted = truncate_for_width(&raw, inner_width);
+            let style = if app.suggestion_index == Some(idx) {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            };
+            Line::from(Span::styled(fitted, style))
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Podpowiedzi [Tab / Shift+Tab] ")
+        .border_style(Style::default().fg(Color::DarkGray));
+    let widget = Paragraph::new(lines).block(block);
+    frame.render_widget(widget, area);
 }
 
 fn render_tab_bar(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::Rect) {
@@ -153,7 +206,7 @@ fn render_address_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::R
 
     let is_editing = app.mode == Mode::EditingAddress;
     let title = if is_editing {
-        " Adres, zapytanie lub :yt <fraza> [Enter: otwórz | Esc: anuluj] "
+        " Adres, zapytanie lub :yt <fraza> [Tab: uzupełnij | Enter: otwórz | Esc: anuluj] "
     } else {
         " Adres [g lub /: edytuj] "
     };
@@ -403,7 +456,19 @@ fn format_status_bar_line(app: &App, max_width: usize) -> String {
     let reader_badge = if app.reader_mode() { " [TREŚĆ]" } else { "" };
     let mouse_badge = if app.mouse_capture { "" } else { " [MYSZ OFF]" };
     let loading_badge = if app.loading() { " [..]" } else { "" };
-    let left = format!("{engine_badge}{reader_badge}{mouse_badge}{loading_badge} {status}");
+    let download_badge = match app.active_download_info() {
+        Some((_name, downloaded, Some(total))) => format!(
+            " [POB {}/{} | X anuluj]",
+            format_byte_size(downloaded),
+            format_byte_size(total)
+        ),
+        Some((_name, downloaded, None)) => {
+            format!(" [POB {} | X anuluj]", format_byte_size(downloaded))
+        }
+        None => String::new(),
+    };
+    let left =
+        format!("{engine_badge}{reader_badge}{mouse_badge}{loading_badge}{download_badge} {status}");
     let right = " | ? pomoc | q wyjście";
 
     if max_width == 0 {

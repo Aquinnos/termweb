@@ -3,14 +3,14 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cookie_store::{CookieStore, RawCookie};
 use encoding_rs::Encoding;
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue, LOCATION};
+use reqwest::header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
 use url::{Url, form_urlencoded};
 
@@ -20,11 +20,21 @@ use crate::sanitize::sanitize_inline;
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 10;
 pub(crate) const MAX_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB after decompression
+pub const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB streaming download cap
+const DOWNLOAD_CHUNK_BYTES: usize = 16 * 1024;
 const META_CHARSET_PRESCAN_BYTES: usize = 1024;
 const DEFAULT_SEARCH_TEMPLATE: &str = "https://lite.duckduckgo.com/lite/?q={}";
 const SEARCH_ENV_VAR: &str = "TERMWEB_SEARCH";
 
 static COOKIE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadOffer {
+    pub url: Url,
+    pub filename: String,
+    pub content_length: Option<u64>,
+    pub content_type: String,
+}
 
 #[derive(Debug)]
 pub enum NetError {
@@ -38,6 +48,10 @@ pub enum NetError {
     DuckDuckGoChallenge,
     InvalidSearchTemplate(String),
     UnsupportedContentType(String),
+    DownloadRequired(Box<DownloadOffer>),
+    DownloadCancelled,
+    DownloadTooLarge { limit_bytes: u64 },
+    NoDownloadDir,
     ResponseTooLarge { limit_bytes: usize },
     NoDataDir,
     CorruptedCookies { path: PathBuf, detail: String },
@@ -91,6 +105,27 @@ impl fmt::Display for NetError {
             NetError::UnsupportedContentType(ct) => {
                 write!(f, "Nieobsługiwany typ treści: {}", sanitize_inline(ct))
             }
+            NetError::DownloadRequired(offer) => {
+                write!(
+                    f,
+                    "Plik do pobrania: {}",
+                    sanitize_inline(&offer.filename)
+                )
+            }
+            NetError::DownloadCancelled => {
+                write!(f, "Anulowano pobieranie")
+            }
+            NetError::DownloadTooLarge { limit_bytes } => {
+                write!(
+                    f,
+                    "Plik przekracza limit rozmiaru pobierania ({})",
+                    format_byte_size(*limit_bytes)
+                )
+            }
+            NetError::NoDownloadDir => write!(
+                f,
+                "Nie można ustalić katalogu pobierania (brak XDG_DOWNLOAD_DIR i HOME)"
+            ),
             NetError::ResponseTooLarge { limit_bytes } => {
                 write!(
                     f,
@@ -120,6 +155,209 @@ impl fmt::Display for NetError {
 }
 
 impl std::error::Error for NetError {}
+
+/// Returns the default download directory:
+/// `$XDG_DOWNLOAD_DIR` or `~/Downloads`.
+pub fn default_download_dir() -> Result<PathBuf, NetError> {
+    if let Some(xdg) = env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join("Downloads"));
+    }
+    Err(NetError::NoDownloadDir)
+}
+
+/// Formats a byte count in human-readable IEC units.
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else if bytes < GIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    }
+}
+
+/// Sanitizes an untrusted server-supplied filename into a safe single path component.
+///
+/// Strips control characters, path separators (`/` and `\`), and leading/trailing dots.
+/// Falls back to `"download"` if nothing safe remains.
+#[cfg(test)]
+pub fn sanitize_download_filename(raw: &str) -> String {
+    sanitize_download_filename_opt(raw).unwrap_or_else(|| "download".to_string())
+}
+
+fn sanitize_download_filename_opt(raw: &str) -> Option<String> {
+    let cleaned: String = sanitize_inline(raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+
+    let last_component = cleaned
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.trim().is_empty())
+        .unwrap_or("");
+
+    let trimmed = last_component
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    // Cap length below typical 255-byte filesystem NAME_MAX while preserving valid UTF-8.
+    const MAX_NAME_BYTES: usize = 200;
+    let mut bounded = String::new();
+    for ch in trimmed.chars() {
+        if bounded.len() + ch.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        bounded.push(ch);
+    }
+    let final_name = bounded.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if final_name.is_empty() {
+        None
+    } else {
+        Some(final_name.to_string())
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses a `Content-Disposition` header, returning `(is_attachment, raw_filename)`.
+fn parse_content_disposition(header: &str) -> (bool, Option<String>) {
+    let mut parts = header.split(';');
+    let disp_type = parts
+        .next()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_attachment = disp_type == "attachment";
+
+    let mut filename_star: Option<String> = None;
+    let mut filename_plain: Option<String> = None;
+
+    for param in parts {
+        let Some((key, val)) = param.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+
+        if key.eq_ignore_ascii_case("filename*") {
+            let unquoted = val.trim_matches('"');
+            if let Some((_, rest)) = unquoted.split_once('\'')
+                && let Some((_, encoded)) = rest.split_once('\'')
+            {
+                let decoded = percent_decode_utf8(encoded);
+                if !decoded.is_empty() {
+                    filename_star = Some(decoded);
+                }
+            }
+        } else if key.eq_ignore_ascii_case("filename") && filename_plain.is_none() {
+            let unquoted = val.trim_matches('"').replace("\\\"", "\"");
+            if !unquoted.is_empty() {
+                filename_plain = Some(unquoted);
+            }
+        }
+    }
+
+    (is_attachment, filename_star.or(filename_plain))
+}
+
+/// Derives a safe download filename from `Content-Disposition` or the URL path.
+pub fn derive_download_filename(content_disposition: Option<&str>, url: &Url) -> String {
+    if let Some(cd) = content_disposition {
+        let (_, raw_name) = parse_content_disposition(cd);
+        if let Some(name) = raw_name.as_deref().and_then(sanitize_download_filename_opt) {
+            return name;
+        }
+    }
+
+    if let Some(segments) = url.path_segments()
+        && let Some(last) = segments.rev().find(|s| !s.is_empty())
+    {
+        let decoded = percent_decode_utf8(last);
+        if let Some(name) = sanitize_download_filename_opt(&decoded) {
+            return name;
+        }
+    }
+
+    "download".to_string()
+}
+
+/// Creates a brand-new file in `dir` without ever overwriting an existing file.
+/// Uses `O_CREAT | O_EXCL` (`create_new`) and non-executable mode `0644` on Unix.
+fn create_unique_download_file(dir: &Path, filename: &str) -> io::Result<(PathBuf, fs::File)> {
+    fs::create_dir_all(dir)?;
+
+    let (stem, ext) = match filename.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < filename.len() => (&filename[..dot], Some(&filename[dot + 1..])),
+        _ => (filename, None),
+    };
+
+    for attempt in 0u32..=10_000 {
+        let candidate_name = if attempt == 0 {
+            filename.to_string()
+        } else if let Some(ext) = ext {
+            format!("{stem}-{attempt}.{ext}")
+        } else {
+            format!("{stem}-{attempt}")
+        };
+        let candidate = dir.join(candidate_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "zbyt wiele plików o tej samej nazwie w katalogu pobierania",
+    ))
+}
 
 /// Returns the default persistent cookie file path:
 /// `$XDG_DATA_HOME/termweb/cookies` or `~/.local/share/termweb/cookies`.
@@ -315,6 +553,7 @@ pub struct FetchResponse {
 
 pub struct HttpClient {
     client: Client,
+    download_client: Client,
     cookies: Arc<CookieJar>,
 }
 
@@ -336,7 +575,21 @@ impl HttpClient {
             .build()
             .map_err(|e| NetError::Http(e.to_string()))?;
 
-        Ok(Self { client, cookies })
+        // Streaming downloads should not be aborted by the short total page timeout;
+        // enforce connect timeout only, while user can cancel at any time.
+        let download_client = Client::builder()
+            .connect_timeout(REQUEST_TIMEOUT)
+            .redirect(Policy::none())
+            .cookie_provider(Arc::clone(&cookies))
+            .user_agent("termweb/0.1")
+            .build()
+            .map_err(|e| NetError::Http(e.to_string()))?;
+
+        Ok(Self {
+            client,
+            download_client,
+            cookies,
+        })
     }
 
     pub fn cookies(&self) -> Arc<CookieJar> {
@@ -345,6 +598,175 @@ impl HttpClient {
 
     pub fn fetch(&self, url: &Url) -> Result<FetchResponse, NetError> {
         self.send_with_redirects(FormMethod::Get, url, None, false)
+    }
+
+    /// Probes a URL with GET (without reading the body) to determine filename and size
+    /// before prompting the user for download confirmation.
+    pub fn probe_download(&self, url: &Url) -> Result<DownloadOffer, NetError> {
+        let response = self.open_get_stream(&self.client, url, None)?;
+        let final_url = response.url().clone();
+        let cd_header = response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok());
+        let content_type_header = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let (media_type, _) = parse_content_type(content_type_header);
+        let content_length = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| response.content_length());
+        let filename = derive_download_filename(cd_header, &final_url);
+        drop(response);
+
+        Ok(DownloadOffer {
+            url: final_url,
+            filename,
+            content_length,
+            content_type: media_type,
+        })
+    }
+
+    /// Streams `url` into a unique non-executable file inside `dir`, enforcing `max_bytes`
+    /// and cooperative `cancel`. Any incomplete file is deleted on error or cancellation.
+    pub fn download_to_dir<F>(
+        &self,
+        url: &Url,
+        suggested_filename: &str,
+        dir: &Path,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<(PathBuf, u64), NetError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NetError::DownloadCancelled);
+        }
+
+        let mut response = self.open_get_stream(&self.download_client, url, Some(cancel))?;
+        let final_url = response.url().clone();
+        let total = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| response.content_length());
+
+        if let Some(len) = total
+            && len > max_bytes
+        {
+            return Err(NetError::DownloadTooLarge {
+                limit_bytes: max_bytes,
+            });
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NetError::DownloadCancelled);
+        }
+
+        let cd_header = response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok());
+        let safe_name = sanitize_download_filename_opt(suggested_filename)
+            .unwrap_or_else(|| derive_download_filename(cd_header, &final_url));
+        let (dest_path, mut file) = create_unique_download_file(dir, &safe_name).map_err(NetError::Io)?;
+
+        let mut buf = [0u8; DOWNLOAD_CHUNK_BYTES];
+        let mut written: u64 = 0;
+        let mut last_report = Instant::now();
+
+        let stream_res: Result<(), NetError> = (|| {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(NetError::DownloadCancelled);
+                }
+                let n = response.read(&mut buf).map_err(NetError::Io)?;
+                if n == 0 {
+                    break;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(NetError::DownloadCancelled);
+                }
+                written = written.saturating_add(n as u64);
+                if written > max_bytes {
+                    return Err(NetError::DownloadTooLarge {
+                        limit_bytes: max_bytes,
+                    });
+                }
+                file.write_all(&buf[..n]).map_err(NetError::Io)?;
+                if last_report.elapsed() >= Duration::from_millis(100) {
+                    on_progress(written, total);
+                    last_report = Instant::now();
+                }
+            }
+            file.flush().map_err(NetError::Io)?;
+            Ok(())
+        })();
+
+        drop(file);
+
+        if let Err(err) = stream_res {
+            let _ = fs::remove_file(&dest_path);
+            return Err(err);
+        }
+
+        on_progress(written, total);
+        Ok((dest_path, written))
+    }
+
+    fn open_get_stream(
+        &self,
+        client: &Client,
+        initial_url: &Url,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<reqwest::blocking::Response, NetError> {
+        validate_scheme(initial_url)?;
+        let mut current_url = initial_url.clone();
+
+        for hop in 0..=MAX_REDIRECTS {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(NetError::DownloadCancelled);
+            }
+            let response = client
+                .get(current_url.clone())
+                .send()
+                .map_err(|e| NetError::Http(e.to_string()))?;
+            let status = response.status().as_u16();
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop >= MAX_REDIRECTS {
+                    return Err(NetError::TooManyRedirects);
+                }
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        NetError::Http(format!("Przekierowanie HTTP {status} bez nagłówka Location"))
+                    })?;
+                let next_url = current_url
+                    .join(location.trim())
+                    .map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+                validate_scheme(&next_url)?;
+                current_url = next_url;
+                continue;
+            }
+
+            let final_url = response.url().clone();
+            validate_scheme(&final_url)?;
+            check_response_status(status, &final_url)?;
+            return Ok(response);
+        }
+
+        Err(NetError::TooManyRedirects)
     }
 
     pub fn submit(&self, request: &FormRequest) -> Result<FetchResponse, NetError> {
@@ -386,7 +808,10 @@ impl HttpClient {
                 FormMethod::Get => self.client.get(current_url.clone()),
                 FormMethod::Post => self.client.post(current_url.clone()),
             }
-            .header(ACCEPT, "text/html, application/xhtml+xml, text/plain;q=0.9");
+            .header(
+                ACCEPT,
+                "text/html, application/xhtml+xml, text/plain;q=0.9, */*;q=0.1",
+            );
 
             if let Some(ref payload) = body {
                 req = req
@@ -448,9 +873,31 @@ impl HttpClient {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
+            let content_disposition_header = response
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok());
 
             let (media_type, header_charset) = parse_content_type(content_type_header);
-            if !is_allowed_media_type(&media_type) {
+            let is_attachment = content_disposition_header
+                .is_some_and(|cd| parse_content_disposition(cd).0);
+
+            if is_attachment || !is_allowed_media_type(&media_type) {
+                if method == FormMethod::Get {
+                    let content_length = response
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .or_else(|| response.content_length());
+                    let filename = derive_download_filename(content_disposition_header, &final_url);
+                    return Err(NetError::DownloadRequired(Box::new(DownloadOffer {
+                        url: final_url,
+                        filename,
+                        content_length,
+                        content_type: media_type,
+                    })));
+                }
                 return Err(NetError::UnsupportedContentType(if media_type.is_empty() {
                     "brak nagłówka Content-Type".to_string()
                 } else {
@@ -1243,6 +1690,130 @@ mod tests {
         };
         let err = client.submit(&req_307).unwrap_err();
         assert!(matches!(err, NetError::CrossOriginPostRedirect { .. }));
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn sanitizes_hostile_download_filenames_and_parses_content_disposition() {
+        assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_filename("C:\\evil\\run.sh"), "run.sh");
+        assert_eq!(sanitize_download_filename("...bashrc"), "bashrc");
+        assert_eq!(sanitize_download_filename(".hidden"), "hidden");
+        assert_eq!(sanitize_download_filename(".."), "download");
+        assert_eq!(sanitize_download_filename("///"), "download");
+        assert_eq!(
+            sanitize_download_filename("bad\x1b[31m\x00\nname.txt"),
+            "bad[31m name.txt"
+        );
+
+        let url = Url::parse("https://example.com/files/report%202026.pdf").unwrap();
+        assert_eq!(derive_download_filename(None, &url), "report 2026.pdf");
+        assert_eq!(
+            derive_download_filename(
+                Some("attachment; filename=\"../../.evil.bin\""),
+                &url
+            ),
+            "evil.bin"
+        );
+        assert_eq!(
+            derive_download_filename(
+                Some("attachment; filename=\"fallback.txt\"; filename*=UTF-8''za%C5%BC%C3%B3%C5%82%C4%87.pdf"),
+                &url
+            ),
+            "zażółć.pdf"
+        );
+    }
+
+    #[test]
+    fn fetch_offers_download_for_attachment_and_binary_and_streams_without_overwriting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. Fetch on attachment HTML -> triggers DownloadRequired
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=\"../.secret.txt\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                );
+            }
+            // 2. Actual download #1
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                );
+            }
+            // 3. Actual download #2 (must NOT overwrite existing file)
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld",
+                );
+            }
+            // 4. Download exceeding size limit (must delete incomplete file)
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n0123456789ABCDEF",
+                );
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let url = Url::parse(&format!("http://{addr}/file")).unwrap();
+
+        let err = client.fetch(&url).unwrap_err();
+        let NetError::DownloadRequired(offer) = err else {
+            panic!("expected DownloadRequired, got {err:?}");
+        };
+        assert_eq!(offer.filename, "secret.txt");
+        assert_eq!(offer.content_length, Some(5));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let (p1, n1) = client
+            .download_to_dir(&url, &offer.filename, tmp.path(), 1024, &cancel, |_, _| {})
+            .unwrap();
+        assert_eq!(n1, 5);
+        assert_eq!(p1.file_name().unwrap(), "secret.txt");
+        assert_eq!(fs::read(&p1).unwrap(), b"hello");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o111, 0, "downloaded file must not be executable");
+        }
+
+        // Second download with same filename creates secret-1.txt and preserves secret.txt.
+        let (p2, n2) = client
+            .download_to_dir(&url, &offer.filename, tmp.path(), 1024, &cancel, |_, _| {})
+            .unwrap();
+        assert_eq!(n2, 5);
+        assert_eq!(p2.file_name().unwrap(), "secret-1.txt");
+        assert_eq!(fs::read(&p1).unwrap(), b"hello");
+        assert_eq!(fs::read(&p2).unwrap(), b"world");
+
+        // Size limit exceeded -> returns DownloadTooLarge and removes incomplete file.
+        let limit_err = client
+            .download_to_dir(&url, "too-big.bin", tmp.path(), 8, &cancel, |_, _| {})
+            .unwrap_err();
+        assert!(matches!(limit_err, NetError::DownloadTooLarge { .. }));
+        assert!(!tmp.path().join("too-big.bin").exists());
+
+        // Non-http scheme rejected before any network call.
+        let bad_url = Url::parse("file:///etc/passwd").unwrap();
+        assert!(matches!(
+            client.download_to_dir(&bad_url, "passwd", tmp.path(), 1024, &cancel, |_, _| {}),
+            Err(NetError::UnsupportedScheme(_))
+        ));
 
         let _ = server.join();
     }

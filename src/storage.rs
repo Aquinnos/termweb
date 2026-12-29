@@ -12,6 +12,8 @@ use crate::engine::{Block, Page, Span};
 use crate::sanitize::sanitize_inline;
 
 pub const BOOKMARKS_PAGE_URL: &str = "termweb://bookmarks";
+pub const HISTORY_PAGE_URL: &str = "termweb://history";
+pub const MAX_HISTORY_ENTRIES: usize = 500;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -21,11 +23,24 @@ pub struct Bookmark {
     pub url: Url,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRecord {
+    pub title: String,
+    pub url: Url,
+}
+
 #[derive(Debug)]
 pub enum StorageError {
     NoDataDir,
-    Io(io::Error),
-    Corrupted { path: PathBuf, detail: String },
+    Io {
+        kind: &'static str,
+        err: io::Error,
+    },
+    Corrupted {
+        kind: &'static str,
+        path: PathBuf,
+        detail: String,
+    },
 }
 
 impl fmt::Display for StorageError {
@@ -37,12 +52,16 @@ impl fmt::Display for StorageError {
                     "Nie można ustalić katalogu danych (brak XDG_DATA_HOME i HOME)"
                 )
             }
-            StorageError::Io(err) => {
-                write!(f, "Błąd zapisu/odczytu zakładek: {}", sanitize_inline(&err.to_string()))
+            StorageError::Io { kind, err } => {
+                write!(
+                    f,
+                    "Błąd zapisu/odczytu {kind}: {}",
+                    sanitize_inline(&err.to_string())
+                )
             }
-            StorageError::Corrupted { path, detail } => write!(
+            StorageError::Corrupted { kind, path, detail } => write!(
                 f,
-                "Uszkodzony plik zakładek ({}): {}",
+                "Uszkodzony plik {kind} ({}): {}",
                 sanitize_inline(&path.display().to_string()),
                 sanitize_inline(detail)
             ),
@@ -52,18 +71,34 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-pub fn default_bookmarks_path() -> Result<PathBuf, StorageError> {
+fn default_data_file(filename: &str) -> Result<PathBuf, StorageError> {
     if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(xdg).join("termweb").join("bookmarks"));
+        return Ok(PathBuf::from(xdg).join("termweb").join(filename));
     }
     if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(home)
             .join(".local")
             .join("share")
             .join("termweb")
-            .join("bookmarks"));
+            .join(filename));
     }
     Err(StorageError::NoDataDir)
+}
+
+pub fn default_bookmarks_path() -> Result<PathBuf, StorageError> {
+    default_data_file("bookmarks")
+}
+
+pub fn default_history_path() -> Result<PathBuf, StorageError> {
+    default_data_file("history")
+}
+
+/// Returns a copy of `url` with any username/password userinfo stripped.
+pub fn strip_url_userinfo(url: &Url) -> Url {
+    let mut clean = url.clone();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean
 }
 
 /// Loads bookmarks from `path`.
@@ -72,28 +107,56 @@ pub fn default_bookmarks_path() -> Result<PathBuf, StorageError> {
 /// or non-http(s) URL is returned as `StorageError::Corrupted` rather than
 /// silently resetting the file.
 pub fn load_bookmarks(path: &Path) -> Result<Vec<Bookmark>, StorageError> {
+    let pairs = load_url_records(path, "zakładek", false)?;
+    Ok(pairs
+        .into_iter()
+        .map(|(title, url)| Bookmark { title, url })
+        .collect())
+}
+
+/// Loads persistent browsing history from `path`.
+///
+/// A missing file yields an empty list. Any malformed JSON, wrong structure,
+/// or non-http(s) URL is returned as `StorageError::Corrupted` rather than
+/// silently resetting the file.
+pub fn load_history(path: &Path) -> Result<Vec<HistoryRecord>, StorageError> {
+    let pairs = load_url_records(path, "historii", true)?;
+    Ok(pairs
+        .into_iter()
+        .map(|(title, url)| HistoryRecord { title, url })
+        .collect())
+}
+
+fn load_url_records(
+    path: &Path,
+    kind: &'static str,
+    strip_userinfo: bool,
+) -> Result<Vec<(String, Url)>, StorageError> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(StorageError::Io(err)),
+        Err(err) => return Err(StorageError::Io { kind, err }),
     };
 
     let root: Value = serde_json::from_slice(&bytes).map_err(|err| StorageError::Corrupted {
+        kind,
         path: path.to_path_buf(),
         detail: err.to_string(),
     })?;
 
     let Some(entries) = root.as_array() else {
         return Err(StorageError::Corrupted {
+            kind,
             path: path.to_path_buf(),
             detail: "oczekiwano tablicy JSON".to_owned(),
         });
     };
 
-    let mut bookmarks = Vec::with_capacity(entries.len());
+    let mut records = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
         let Some(obj) = entry.as_object() else {
             return Err(StorageError::Corrupted {
+                kind,
                 path: path.to_path_buf(),
                 detail: format!("wpis #{idx} nie jest obiektem"),
             });
@@ -101,27 +164,36 @@ pub fn load_bookmarks(path: &Path) -> Result<Vec<Bookmark>, StorageError> {
 
         let Some(url_raw) = obj.get("url").and_then(Value::as_str) else {
             return Err(StorageError::Corrupted {
+                kind,
                 path: path.to_path_buf(),
                 detail: format!("wpis #{idx} nie ma poprawnego pola url"),
             });
         };
         let clean_url = sanitize_inline(url_raw);
-        let url = Url::parse(clean_url.trim()).map_err(|err| StorageError::Corrupted {
+        let parsed = Url::parse(clean_url.trim()).map_err(|err| StorageError::Corrupted {
+            kind,
             path: path.to_path_buf(),
             detail: format!("wpis #{idx} ma nieprawidłowy URL: {err}"),
         })?;
-        if !matches!(url.scheme(), "http" | "https") {
+        if !matches!(parsed.scheme(), "http" | "https") {
             return Err(StorageError::Corrupted {
+                kind,
                 path: path.to_path_buf(),
                 detail: format!(
                     "wpis #{idx} ma niedozwolony schemat URL: {}",
-                    url.scheme()
+                    parsed.scheme()
                 ),
             });
         }
+        let url = if strip_userinfo {
+            strip_url_userinfo(&parsed)
+        } else {
+            parsed
+        };
 
         let Some(title_raw) = obj.get("title").and_then(Value::as_str) else {
             return Err(StorageError::Corrupted {
+                kind,
                 path: path.to_path_buf(),
                 detail: format!("wpis #{idx} nie ma poprawnego pola title"),
             });
@@ -133,22 +205,14 @@ pub fn load_bookmarks(path: &Path) -> Result<Vec<Bookmark>, StorageError> {
             clean_title
         };
 
-        bookmarks.push(Bookmark { title, url });
+        records.push((title, url));
     }
 
-    Ok(bookmarks)
+    Ok(records)
 }
 
 /// Atomically writes `bookmarks` to `path` with mode `0600` on Unix.
 pub fn save_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<(), StorageError> {
-    let parent = path.parent().ok_or_else(|| {
-        StorageError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ścieżka zakładek nie ma katalogu nadrzędnego",
-        ))
-    })?;
-    fs::create_dir_all(parent).map_err(StorageError::Io)?;
-
     let payload: Vec<Value> = bookmarks
         .iter()
         .filter(|b| matches!(b.url.scheme(), "http" | "https"))
@@ -159,12 +223,50 @@ pub fn save_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<(), Storage
             })
         })
         .collect();
-    let mut encoded = serde_json::to_vec_pretty(&payload)
-        .map_err(|err| StorageError::Io(io::Error::other(err)))?;
+    save_json_atomic(path, "zakładek", ".bookmarks.tmp", &payload)
+}
+
+/// Atomically writes persistent history entries to `path` with mode `0600` on Unix,
+/// stripping URL userinfo and capping at [`MAX_HISTORY_ENTRIES`].
+pub fn save_history(path: &Path, entries: &[HistoryRecord]) -> Result<(), StorageError> {
+    let payload: Vec<Value> = entries
+        .iter()
+        .filter(|e| matches!(e.url.scheme(), "http" | "https"))
+        .take(MAX_HISTORY_ENTRIES)
+        .map(|e| {
+            let clean_url = strip_url_userinfo(&e.url);
+            json!({
+                "title": sanitize_inline(&e.title),
+                "url": clean_url.as_str(),
+            })
+        })
+        .collect();
+    save_json_atomic(path, "historii", ".history.tmp", &payload)
+}
+
+fn save_json_atomic(
+    path: &Path,
+    kind: &'static str,
+    tmp_prefix: &str,
+    payload: &[Value],
+) -> Result<(), StorageError> {
+    let parent = path.parent().ok_or_else(|| StorageError::Io {
+        kind,
+        err: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ścieżka pliku nie ma katalogu nadrzędnego",
+        ),
+    })?;
+    fs::create_dir_all(parent).map_err(|err| StorageError::Io { kind, err })?;
+
+    let mut encoded = serde_json::to_vec_pretty(payload).map_err(|err| StorageError::Io {
+        kind,
+        err: io::Error::other(err),
+    })?;
     encoded.push(b'\n');
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".bookmarks.tmp.{}.{seq}", std::process::id());
+    let tmp_name = format!("{tmp_prefix}.{}.{seq}", std::process::id());
     let tmp_path = parent.join(tmp_name);
 
     let write_res = (|| -> io::Result<()> {
@@ -192,10 +294,82 @@ pub fn save_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<(), Storage
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io(err));
+        return Err(StorageError::Io { kind, err });
     }
 
     Ok(())
+}
+
+/// Inserts a visited HTTP(S) page at the front of `entries` (deduplicated by stripped URL,
+/// capped at [`MAX_HISTORY_ENTRIES`]). Returns `false` for non-HTTP(S) URLs.
+pub fn record_history_visit(entries: &mut Vec<HistoryRecord>, url: &Url, raw_title: &str) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let clean_url = strip_url_userinfo(url);
+    let had_userinfo = !url.username().is_empty() || url.password().is_some();
+    let sanitized_title = sanitize_inline(raw_title).trim().to_owned();
+    let raw_url_inline = sanitize_inline(url.as_str());
+    let title = if sanitized_title.is_empty() || (had_userinfo && sanitized_title == raw_url_inline)
+    {
+        sanitize_inline(clean_url.as_str())
+    } else {
+        sanitized_title
+    };
+
+    entries.retain(|e| e.url != clean_url);
+    entries.insert(
+        0,
+        HistoryRecord {
+            title,
+            url: clean_url,
+        },
+    );
+    entries.truncate(MAX_HISTORY_ENTRIES);
+    true
+}
+
+/// Builds a regular [`Page`] displaying persistent browsing history as normal links.
+pub fn build_history_page(entries: &[HistoryRecord]) -> Page {
+    let url = Url::parse(HISTORY_PAGE_URL).expect("valid static history URL");
+    let mut blocks = Vec::with_capacity(entries.len() + 2);
+    blocks.push(Block::Heading {
+        level: 1,
+        spans: vec![Span::Text("Historia".to_owned())],
+    });
+
+    if entries.is_empty() {
+        blocks.push(Block::Paragraph(vec![Span::Text(
+            "Brak zapisanej historii.".to_owned(),
+        )]));
+    } else {
+        blocks.push(Block::Paragraph(vec![Span::Text(
+            "Enter otwiera stronę; 'c' czyści historię (wymaga potwierdzenia).".to_owned(),
+        )]));
+        for (idx, item) in entries.iter().enumerate() {
+            let label = format!(
+                "{} ({})",
+                sanitize_inline(&item.title),
+                sanitize_inline(item.url.as_str())
+            );
+            blocks.push(Block::ListItem {
+                depth: 0,
+                marker: format!("{}.", idx + 1),
+                spans: vec![Span::Link {
+                    text: label,
+                    url: item.url.clone(),
+                }],
+            });
+        }
+    }
+
+    Page {
+        url,
+        title: "Historia".to_owned(),
+        blocks,
+        reader_blocks: None,
+        forms: Vec::new(),
+    }
 }
 
 /// Builds a regular [`Page`] displaying all saved bookmarks as normal links.
@@ -356,5 +530,66 @@ mod tests {
             Block::ListItem { spans, .. }
                 if matches!(spans.first(), Some(Span::Link { url, .. }) if url.as_str() == "https://www.rust-lang.org/")
         )));
+    }
+
+    #[test]
+    fn history_roundtrip_strips_userinfo_caps_limit_and_detects_corruption() {
+        let dir = temp_dir("history");
+        let path = dir.join("history");
+
+        assert_eq!(load_history(&path).unwrap(), Vec::new());
+
+        let mut entries = Vec::new();
+        // Internal URLs must not be recorded.
+        assert!(!record_history_visit(
+            &mut entries,
+            &Url::parse("termweb://help").unwrap(),
+            "Pomoc"
+        ));
+
+        // Userinfo must be stripped from URL and fallback title.
+        let with_creds = Url::parse("https://alice:secret@example.com/private").unwrap();
+        assert!(record_history_visit(
+            &mut entries,
+            &with_creds,
+            with_creds.as_str()
+        ));
+        assert_eq!(entries[0].url.as_str(), "https://example.com/private");
+        assert!(!entries[0].title.contains("secret"));
+        assert!(!entries[0].title.contains("alice"));
+
+        // Cap at MAX_HISTORY_ENTRIES.
+        for i in 0..(MAX_HISTORY_ENTRIES + 25) {
+            let u = Url::parse(&format!("https://example.com/page/{i}")).unwrap();
+            assert!(record_history_visit(&mut entries, &u, &format!("Strona {i}")));
+        }
+        assert_eq!(entries.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(
+            entries[0].url.as_str(),
+            format!("https://example.com/page/{}", MAX_HISTORY_ENTRIES + 24)
+        );
+
+        save_history(&path, &entries).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = load_history(&path).unwrap();
+        assert_eq!(loaded.len(), MAX_HISTORY_ENTRIES);
+
+        let page = build_history_page(&loaded[..2]);
+        assert_eq!(page.url.as_str(), HISTORY_PAGE_URL);
+        assert_eq!(page.title, "Historia");
+
+        // Corrupted history file returns error with Polish message and is not wiped.
+        fs::write(&path, b"not-json").unwrap();
+        let err = load_history(&path).unwrap_err();
+        assert!(err.to_string().contains("Uszkodzony plik historii"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not-json");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

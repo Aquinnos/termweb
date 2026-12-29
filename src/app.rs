@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
@@ -8,20 +9,23 @@ use crossterm::event::{
 use url::Url;
 
 use crate::engine::{
-    Block, Engine, FieldKind, Form, FormMethod, Page, Span, build_form_request,
+    Block, Engine, EngineError, FieldKind, Form, FormMethod, Page, Span, build_form_request,
 };
 use crate::layout::{
     PageLayout, SearchMatch, Target, TargetKind, find_matches, layout_page_with_reader,
 };
 use crate::media::{MediaError, MediaKind};
-use crate::net;
+use crate::net::{self, DownloadOffer, HttpClient, MAX_DOWNLOAD_BYTES, NetError};
 use crate::sanitize::sanitize_inline;
-use crate::storage::{self, BOOKMARKS_PAGE_URL, Bookmark, StorageError};
+use crate::storage::{
+    self, BOOKMARKS_PAGE_URL, Bookmark, HISTORY_PAGE_URL, HistoryRecord, StorageError,
+};
 use crate::youtube;
 
 const MAX_HISTORY: usize = 50;
 const MAX_LINK_NUMBER_DIGITS: usize = 6;
 const MOUSE_SCROLL_LINES: usize = 3;
+const MAX_ADDRESS_SUGGESTIONS: usize = 5;
 const HELP_PAGE_URL: &str = "termweb://help";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +34,50 @@ pub enum Mode {
     EditingAddress,
     EditingField,
     Searching,
+    Confirming,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressSuggestion {
+    pub is_bookmark: bool,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+enum ConfirmAction {
+    ClearHistory,
+    Download(DownloadOffer),
+}
+
+pub struct ActiveDownload {
+    id: u64,
+    pub filename: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum DownloadEvent {
+    ProbeReady(Result<DownloadOffer, String>),
+    Progress {
+        id: u64,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Finished {
+        id: u64,
+        path: PathBuf,
+        bytes: u64,
+    },
+    Cancelled {
+        id: u64,
+        filename: String,
+    },
+    Failed {
+        id: u64,
+        error: String,
+    },
 }
 
 /// Screen coordinates recorded during rendering for mouse click hit-testing.
@@ -67,12 +115,18 @@ pub struct TabSummary {
     pub js_mode: bool,
 }
 
+enum LoadOutcome {
+    Page(Page),
+    Download(DownloadOffer),
+    Error(String),
+}
+
 struct LoadResult {
     tab_id: u64,
     request_id: u64,
     replace_current: bool,
     from_post: bool,
-    result: Result<Page, String>,
+    outcome: LoadOutcome,
 }
 
 #[derive(Debug, Clone)]
@@ -310,10 +364,24 @@ pub struct App {
     tabs: Vec<Tab>,
     active_tab: usize,
     bookmarks_path: Option<PathBuf>,
+    bookmarks_cache: Vec<Bookmark>,
+    history_path: Option<PathBuf>,
+    history_entries: Vec<HistoryRecord>,
+    history_corrupted: Option<String>,
+
+    http_client: Option<Arc<HttpClient>>,
+    download_dir: Option<PathBuf>,
+    download_tx: mpsc::Sender<DownloadEvent>,
+    download_rx: mpsc::Receiver<DownloadEvent>,
+    next_download_id: u64,
+    active_download: Option<ActiveDownload>,
+    pending_confirm: Option<ConfirmAction>,
 
     pub mode: Mode,
     pub address_input: String,
     pub address_cursor: usize,
+    pub address_suggestions: Vec<AddressSuggestion>,
+    pub suggestion_index: Option<usize>,
     pub search_input: String,
     pub search_cursor: usize,
     pub field_edit: Option<FieldEdit>,
@@ -324,7 +392,7 @@ pub struct App {
     pub mouse_capture: bool,
     pub hit_map: UiHitMap,
     pending_play: Option<PendingPlay>,
-    cookie_warning: Option<String>,
+    startup_warning: Option<String>,
 }
 
 impl App {
@@ -340,6 +408,11 @@ impl App {
         bookmarks_path: Option<PathBuf>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (download_tx, download_rx) = mpsc::channel();
+        let bookmarks_cache = bookmarks_path
+            .as_deref()
+            .and_then(|p| storage::load_bookmarks(p).ok())
+            .unwrap_or_default();
         Self {
             static_engine,
             js_engine,
@@ -351,9 +424,22 @@ impl App {
             tabs: vec![Tab::new(1, js_mode)],
             active_tab: 0,
             bookmarks_path,
+            bookmarks_cache,
+            history_path: None,
+            history_entries: Vec::new(),
+            history_corrupted: None,
+            http_client: None,
+            download_dir: None,
+            download_tx,
+            download_rx,
+            next_download_id: 0,
+            active_download: None,
+            pending_confirm: None,
             mode: Mode::Normal,
             address_input: String::new(),
             address_cursor: 0,
+            address_suggestions: Vec::new(),
+            suggestion_index: None,
             search_input: String::new(),
             search_cursor: 0,
             field_edit: None,
@@ -366,18 +452,71 @@ impl App {
             mouse_capture: true,
             hit_map: UiHitMap::default(),
             pending_play: None,
-            cookie_warning: None,
+            startup_warning: None,
         }
     }
 
+    pub fn set_history_path(&mut self, path: Option<PathBuf>) {
+        self.history_path = path.clone();
+        self.history_entries.clear();
+        self.history_corrupted = None;
+        if let Some(ref p) = path {
+            match storage::load_history(p) {
+                Ok(entries) => self.history_entries = entries,
+                Err(err) => {
+                    let msg = format!("Błąd historii: {}", sanitize_inline(&err.to_string()));
+                    self.history_corrupted = Some(err.to_string());
+                    self.set_startup_warning(msg);
+                }
+            }
+        }
+    }
+
+    pub fn set_downloader(&mut self, client: Arc<HttpClient>, download_dir: Option<PathBuf>) {
+        self.http_client = Some(client);
+        self.download_dir = download_dir;
+    }
+
     pub fn set_cookie_warning(&mut self, msg: String) {
+        self.set_startup_warning(msg);
+    }
+
+    fn set_startup_warning(&mut self, msg: String) {
         self.status_message = msg.clone();
-        self.cookie_warning = Some(msg);
+        match &mut self.startup_warning {
+            Some(existing) => {
+                existing.push_str(" | ");
+                existing.push_str(&msg);
+                self.status_message = existing.clone();
+            }
+            None => {
+                self.startup_warning = Some(msg);
+            }
+        }
+    }
+
+    pub fn active_download_info(&self) -> Option<(&str, u64, Option<u64>)> {
+        self.active_download
+            .as_ref()
+            .map(|dl| (dl.filename.as_str(), dl.downloaded, dl.total))
+    }
+
+    pub fn cancel_active_download_for_exit(&mut self) {
+        if let Some(ref dl) = self.active_download {
+            dl.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
     pub fn with_bookmarks_path(mut self, path: PathBuf) -> Self {
+        self.bookmarks_cache = storage::load_bookmarks(&path).unwrap_or_default();
         self.bookmarks_path = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_history_path(mut self, path: PathBuf) -> Self {
+        self.set_history_path(Some(path));
         self
     }
 
@@ -499,13 +638,19 @@ impl App {
         };
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = engine.load(&url).map_err(|err| err.to_string());
+            let outcome = match engine.load(&url) {
+                Ok(page) => LoadOutcome::Page(page),
+                Err(EngineError::Net(NetError::DownloadRequired(offer))) => {
+                    LoadOutcome::Download(*offer)
+                }
+                Err(err) => LoadOutcome::Error(err.to_string()),
+            };
             let _ = tx.send(LoadResult {
                 tab_id,
                 request_id,
                 replace_current,
                 from_post: false,
-                result,
+                outcome,
             });
         });
     }
@@ -566,15 +711,18 @@ impl App {
 
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = youtube::search(&trimmed)
+            let outcome = match youtube::search(&trimmed)
                 .map(|videos| youtube::build_results_page(&trimmed, &videos))
-                .map_err(|err| err.to_string());
+            {
+                Ok(page) => LoadOutcome::Page(page),
+                Err(err) => LoadOutcome::Error(err.to_string()),
+            };
             let _ = tx.send(LoadResult {
                 tab_id,
                 request_id,
                 replace_current: false,
                 from_post: false,
-                result,
+                outcome,
             });
         });
     }
@@ -663,6 +811,7 @@ impl App {
 
         match storage::save_bookmarks(&path, &bookmarks) {
             Ok(()) => {
+                self.bookmarks_cache = bookmarks;
                 self.status_message = format!("Dodano do zakładek: {clean_title}");
             }
             Err(err) => {
@@ -684,6 +833,7 @@ impl App {
                 return;
             }
         };
+        self.bookmarks_cache = bookmarks.clone();
 
         let page = storage::build_bookmarks_page(&bookmarks);
         let already_on_bookmarks = self
@@ -762,11 +912,345 @@ impl App {
             self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
             return;
         }
+        self.bookmarks_cache = bookmarks.clone();
 
         let refreshed = storage::build_bookmarks_page(&bookmarks);
         self.tab_mut().replace_current_page(refreshed);
         self.link_number_buf.clear();
         self.status_message = format!("Usunięto zakładkę: {}", sanitize_inline(&removed.title));
+    }
+
+    pub fn open_history(&mut self) {
+        if let Some(ref err) = self.history_corrupted {
+            self.status_message = format!("Błąd historii: {}", sanitize_inline(err));
+            return;
+        }
+        if self.history_path.is_none() {
+            self.status_message = format!("Błąd historii: {}", StorageError::NoDataDir);
+            return;
+        }
+
+        let page = storage::build_history_page(&self.history_entries);
+        let already_on_history = self
+            .current_page()
+            .is_some_and(|p| p.url.as_str() == HISTORY_PAGE_URL);
+
+        {
+            let tab = self.tab_mut();
+            tab.active_request_id = None;
+            tab.loading = false;
+            if already_on_history {
+                tab.replace_current_page(page);
+            } else {
+                tab.push_history_page(page);
+            }
+        }
+        self.link_number_buf.clear();
+        self.status_message = format!("Historia ({})", self.history_entries.len());
+    }
+
+    fn request_clear_history(&mut self) {
+        let is_history_page = self
+            .current_page()
+            .is_some_and(|p| p.url.as_str() == HISTORY_PAGE_URL);
+        if !is_history_page {
+            return;
+        }
+        if let Some(ref err) = self.history_corrupted {
+            self.status_message = format!("Błąd historii: {}", sanitize_inline(err));
+            return;
+        }
+        if self.history_entries.is_empty() {
+            self.status_message = "Historia jest już pusta.".to_string();
+            return;
+        }
+
+        self.pending_confirm = Some(ConfirmAction::ClearHistory);
+        self.mode = Mode::Confirming;
+        self.link_number_buf.clear();
+        self.status_message = "Wyczyścić całą historię? [t/n]".to_string();
+    }
+
+    fn clear_history_confirmed(&mut self) {
+        if let Some(ref err) = self.history_corrupted {
+            self.status_message = format!("Błąd historii: {}", sanitize_inline(err));
+            return;
+        }
+        let Some(ref path) = self.history_path else {
+            self.status_message = format!("Błąd historii: {}", StorageError::NoDataDir);
+            return;
+        };
+
+        if let Err(err) = storage::save_history(path, &[]) {
+            self.status_message = format!("Błąd historii: {}", sanitize_inline(&err.to_string()));
+            return;
+        }
+
+        self.history_entries.clear();
+        if self
+            .current_page()
+            .is_some_and(|p| p.url.as_str() == HISTORY_PAGE_URL)
+        {
+            let refreshed = storage::build_history_page(&self.history_entries);
+            self.tab_mut().replace_current_page(refreshed);
+        }
+        self.status_message = "Wyczyszczono historię.".to_string();
+    }
+
+    fn record_persistent_history(&mut self, url: &Url, title: &str) -> Option<String> {
+        if self.history_corrupted.is_some() {
+            return None;
+        }
+        if !storage::record_history_visit(&mut self.history_entries, url, title) {
+            return None;
+        }
+        if let Some(ref path) = self.history_path
+            && let Err(err) = storage::save_history(path, &self.history_entries)
+        {
+            return Some(format!(
+                "Błąd zapisu historii: {}",
+                sanitize_inline(&err.to_string())
+            ));
+        }
+        None
+    }
+
+    fn prompt_download(&mut self, offer: DownloadOffer) {
+        if !matches!(offer.url.scheme(), "http" | "https") {
+            self.status_message = format!(
+                "Błąd pobierania: {}",
+                NetError::UnsupportedScheme(offer.url.scheme().to_string())
+            );
+            return;
+        }
+        if self.active_download.is_some() {
+            self.status_message =
+                "Trwa już inne pobieranie (wciśnij 'X', aby je anulować).".to_string();
+            return;
+        }
+        let size_str = offer
+            .content_length
+            .map(net::format_byte_size)
+            .unwrap_or_else(|| "nieznany rozmiar".to_string());
+        let name = sanitize_inline(&offer.filename);
+        self.status_message = format!("Pobrać „{name}” ({size_str})? [t/n]");
+        self.pending_confirm = Some(ConfirmAction::Download(offer));
+        self.mode = Mode::Confirming;
+        self.link_number_buf.clear();
+    }
+
+    fn download_selected_target(&mut self) {
+        let target = if !self.link_number_buf.is_empty() {
+            let raw = std::mem::take(&mut self.link_number_buf);
+            let Ok(number) = raw.parse::<usize>() else {
+                self.status_message = format!("Nieprawidłowy numer linku: {raw}");
+                return;
+            };
+            self.tab()
+                .cached_layout
+                .as_ref()
+                .and_then(|c| c.layout.targets.iter().find(|t| t.number == number))
+                .cloned()
+        } else if let Some(idx) = self.tab().selected_target {
+            self.tab()
+                .cached_layout
+                .as_ref()
+                .and_then(|c| c.layout.targets.get(idx))
+                .cloned()
+        } else {
+            None
+        };
+
+        let Some(target) = target else {
+            self.status_message =
+                "Zaznacz link (Tab lub wpisz numer) i wciśnij 'D', aby go pobrać.".to_string();
+            return;
+        };
+
+        if matches!(target.kind, TargetKind::Field { .. }) {
+            self.status_message = "Nie można pobrać pola formularza.".to_string();
+            return;
+        }
+
+        if !matches!(target.url.scheme(), "http" | "https") {
+            self.status_message = format!(
+                "Błąd pobierania: {}",
+                NetError::UnsupportedScheme(target.url.scheme().to_string())
+            );
+            return;
+        }
+
+        if self.active_download.is_some() {
+            self.status_message =
+                "Trwa już inne pobieranie (wciśnij 'X', aby je anulować).".to_string();
+            return;
+        }
+
+        let Some(client) = self.http_client.as_ref().map(Arc::clone) else {
+            self.status_message = "Błąd pobierania: brak klienta HTTP.".to_string();
+            return;
+        };
+
+        let url = target.url;
+        self.status_message = format!(
+            "Sprawdzanie pliku do pobrania: {}",
+            sanitize_inline(url.as_str())
+        );
+
+        let tx = self.download_tx.clone();
+        thread::spawn(move || {
+            let res = client.probe_download(&url).map_err(|e| e.to_string());
+            let _ = tx.send(DownloadEvent::ProbeReady(res));
+        });
+    }
+
+    fn start_download(&mut self, offer: DownloadOffer) {
+        if !matches!(offer.url.scheme(), "http" | "https") {
+            self.status_message = format!(
+                "Błąd pobierania: {}",
+                NetError::UnsupportedScheme(offer.url.scheme().to_string())
+            );
+            return;
+        }
+        let Some(client) = self.http_client.as_ref().map(Arc::clone) else {
+            self.status_message = "Błąd pobierania: brak klienta HTTP.".to_string();
+            return;
+        };
+        let dir = match self.download_dir.clone() {
+            Some(d) => d,
+            None => match net::default_download_dir() {
+                Ok(d) => d,
+                Err(err) => {
+                    self.status_message =
+                        format!("Błąd pobierania: {}", sanitize_inline(&err.to_string()));
+                    return;
+                }
+            },
+        };
+
+        self.next_download_id += 1;
+        let id = self.next_download_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let clean_name = sanitize_inline(&offer.filename);
+
+        self.active_download = Some(ActiveDownload {
+            id,
+            filename: clean_name.clone(),
+            downloaded: 0,
+            total: offer.content_length,
+            cancel: Arc::clone(&cancel),
+        });
+        self.status_message = format!("Pobieranie „{clean_name}” (wciśnij 'X', aby anulować)...");
+
+        let tx = self.download_tx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let res = client.download_to_dir(
+                &offer.url,
+                &offer.filename,
+                &dir,
+                MAX_DOWNLOAD_BYTES,
+                &cancel,
+                |downloaded, total| {
+                    let _ = progress_tx.send(DownloadEvent::Progress {
+                        id,
+                        downloaded,
+                        total,
+                    });
+                },
+            );
+            let ev = match res {
+                Ok((path, bytes)) => DownloadEvent::Finished { id, path, bytes },
+                Err(NetError::DownloadCancelled) => DownloadEvent::Cancelled {
+                    id,
+                    filename: offer.filename,
+                },
+                Err(err) => DownloadEvent::Failed {
+                    id,
+                    error: err.to_string(),
+                },
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    fn cancel_active_download(&mut self) {
+        if let Some(ref dl) = self.active_download {
+            dl.cancel.store(true, Ordering::Relaxed);
+            self.status_message = format!(
+                "Anulowanie pobierania: {}...",
+                sanitize_inline(&dl.filename)
+            );
+        } else {
+            self.status_message = "Brak aktywnego pobierania.".to_string();
+        }
+    }
+
+    fn update_address_suggestions(&mut self) {
+        let query = self.address_input.trim().to_lowercase();
+        let mut ranked: Vec<(u8, usize, AddressSuggestion)> = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+
+        // Bookmarks first for deduplication so a URL in both gets marked as bookmark.
+        for (idx, bm) in self.bookmarks_cache.iter().enumerate() {
+            let url_str = sanitize_inline(bm.url.as_str());
+            if let Some(rank) = match_suggestion_rank(&query, &url_str, &bm.title)
+                && seen_urls.insert(url_str.clone())
+            {
+                ranked.push((
+                    rank,
+                    idx,
+                    AddressSuggestion {
+                        is_bookmark: true,
+                        title: sanitize_inline(&bm.title),
+                        url: url_str,
+                    },
+                ));
+            }
+        }
+
+        let offset = self.bookmarks_cache.len();
+        for (idx, rec) in self.history_entries.iter().enumerate() {
+            let url_str = sanitize_inline(rec.url.as_str());
+            if let Some(rank) = match_suggestion_rank(&query, &url_str, &rec.title)
+                && seen_urls.insert(url_str.clone())
+            {
+                ranked.push((
+                    rank,
+                    offset + idx,
+                    AddressSuggestion {
+                        is_bookmark: false,
+                        title: sanitize_inline(&rec.title),
+                        url: url_str,
+                    },
+                ));
+            }
+        }
+
+        ranked.sort_by_key(|(rank, order, _)| (*rank, *order));
+        self.address_suggestions = ranked
+            .into_iter()
+            .take(MAX_ADDRESS_SUGGESTIONS)
+            .map(|(_, _, item)| item)
+            .collect();
+        self.suggestion_index = None;
+    }
+
+    fn cycle_address_suggestion(&mut self, forward: bool) {
+        let count = self.address_suggestions.len();
+        if count == 0 {
+            return;
+        }
+        let next = match (self.suggestion_index, forward) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(i), true) => (i + 1) % count,
+            (Some(0), false) => count - 1,
+            (Some(i), false) => i - 1,
+        };
+        self.suggestion_index = Some(next);
+        self.address_input = self.address_suggestions[next].url.clone();
+        self.address_cursor = self.address_input.chars().count();
     }
 
     fn request_play(&mut self, url: Url, kind: MediaKind) {
@@ -993,13 +1477,19 @@ impl App {
         let tx = self.tx.clone();
         let is_post = request.method == FormMethod::Post;
         thread::spawn(move || {
-            let result = engine.submit(&request).map_err(|err| err.to_string());
+            let outcome = match engine.submit(&request) {
+                Ok(page) => LoadOutcome::Page(page),
+                Err(EngineError::Net(NetError::DownloadRequired(offer))) => {
+                    LoadOutcome::Download(*offer)
+                }
+                Err(err) => LoadOutcome::Error(err.to_string()),
+            };
             let _ = tx.send(LoadResult {
                 tab_id,
                 request_id,
                 replace_current: false,
                 from_post: is_post,
-                result,
+                outcome,
             });
         });
     }
@@ -1037,8 +1527,13 @@ impl App {
             let is_active = tab_idx == self.active_tab;
             self.tabs[tab_idx].loading = false;
 
-            match msg.result {
-                Ok(page) => {
+            match msg.outcome {
+                LoadOutcome::Page(page) => {
+                    let history_err = if !msg.from_post {
+                        self.record_persistent_history(&page.url, &page.title)
+                    } else {
+                        None
+                    };
                     let reader_fallback = self.tabs[tab_idx].reader_mode
                         && page.reader_blocks.is_none()
                         && matches!(page.url.scheme(), "http" | "https");
@@ -1049,8 +1544,10 @@ impl App {
                     };
                     if is_active {
                         self.link_number_buf.clear();
-                        if let Some(warn) = self.cookie_warning.take() {
+                        if let Some(warn) = self.startup_warning.take() {
                             self.status_message = warn;
+                        } else if let Some(err) = history_err {
+                            self.status_message = err;
                         } else if reader_fallback {
                             self.status_message = format!(
                                 "Tryb samej treści: brak wyodrębnionej treści — pokazano pełną stronę ({display_title})."
@@ -1058,12 +1555,18 @@ impl App {
                         } else {
                             self.status_message = format!("Załadowano: {display_title}");
                         }
+                    } else if let Some(err) = history_err {
+                        self.status_message = err;
                     } else {
                         self.status_message =
                             format!("Karta {}: załadowano {display_title}", tab_idx + 1);
                     }
                 }
-                Err(err) => {
+                LoadOutcome::Download(offer) => {
+                    self.tabs[tab_idx].sync_address_bar_to_current_page();
+                    self.prompt_download(offer);
+                }
+                LoadOutcome::Error(err) => {
                     self.tabs[tab_idx].sync_address_bar_to_current_page();
                     let clean_err = sanitize_inline(&err);
                     if is_active {
@@ -1071,6 +1574,50 @@ impl App {
                     } else {
                         self.status_message = format!("Karta {} błąd: {clean_err}", tab_idx + 1);
                     }
+                }
+            }
+        }
+
+        while let Ok(ev) = self.download_rx.try_recv() {
+            match ev {
+                DownloadEvent::ProbeReady(Ok(offer)) => self.prompt_download(offer),
+                DownloadEvent::ProbeReady(Err(err)) => {
+                    self.status_message = format!("Błąd pobierania: {}", sanitize_inline(&err));
+                }
+                DownloadEvent::Progress {
+                    id,
+                    downloaded,
+                    total,
+                } => {
+                    if let Some(ref mut dl) = self.active_download
+                        && dl.id == id
+                    {
+                        dl.downloaded = downloaded;
+                        dl.total = total;
+                    }
+                }
+                DownloadEvent::Finished { id, path, bytes } => {
+                    if self.active_download.as_ref().is_some_and(|dl| dl.id == id) {
+                        self.active_download = None;
+                    }
+                    self.status_message = format!(
+                        "Pobrano: {} ({})",
+                        sanitize_inline(&path.display().to_string()),
+                        net::format_byte_size(bytes)
+                    );
+                }
+                DownloadEvent::Cancelled { id, filename } => {
+                    if self.active_download.as_ref().is_some_and(|dl| dl.id == id) {
+                        self.active_download = None;
+                    }
+                    self.status_message =
+                        format!("Anulowano pobieranie: {}", sanitize_inline(&filename));
+                }
+                DownloadEvent::Failed { id, error } => {
+                    if self.active_download.as_ref().is_some_and(|dl| dl.id == id) {
+                        self.active_download = None;
+                    }
+                    self.status_message = format!("Błąd pobierania: {}", sanitize_inline(&error));
                 }
             }
         }
@@ -1135,6 +1682,7 @@ impl App {
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.cancel_active_download_for_exit();
             self.should_quit = true;
             return;
         }
@@ -1144,6 +1692,7 @@ impl App {
             Mode::EditingAddress => self.handle_editing_key(key),
             Mode::EditingField => self.handle_field_editing_key(key),
             Mode::Searching => self.handle_searching_key(key),
+            Mode::Confirming => self.handle_confirming_key(key),
         }
     }
 
@@ -1392,12 +1941,43 @@ impl App {
         }
     }
 
+    fn handle_confirming_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.mode = Mode::Normal;
+                let Some(action) = self.pending_confirm.take() else {
+                    return;
+                };
+                match action {
+                    ConfirmAction::ClearHistory => self.clear_history_confirmed(),
+                    ConfirmAction::Download(offer) => self.start_download(offer),
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                match self.pending_confirm.take() {
+                    Some(ConfirmAction::ClearHistory) => {
+                        self.status_message = "Anulowano czyszczenie historii.".to_string();
+                    }
+                    Some(ConfirmAction::Download(_)) => {
+                        self.status_message = "Anulowano pobieranie.".to_string();
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_normal_key(&mut self, key: KeyEvent) {
         let max_scroll = self.tab().total_lines.saturating_sub(self.viewport_height);
         let page_step = self.viewport_height.saturating_sub(1).max(1);
 
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                self.cancel_active_download_for_exit();
+                self.should_quit = true;
+            }
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('J') => self.toggle_js_mode(),
             KeyCode::Char('r') => self.toggle_reader_mode(),
@@ -1412,12 +1992,23 @@ impl App {
             KeyCode::Char('b') => self.add_bookmark(),
             KeyCode::Char('B') => self.open_bookmarks(),
             KeyCode::Char('d') => self.delete_selected_bookmark(),
+            KeyCode::Char('H') => self.open_history(),
+            KeyCode::Char('c') => self.request_clear_history(),
+            KeyCode::Char('D') => self.download_selected_target(),
+            KeyCode::Char('X') => self.cancel_active_download(),
             KeyCode::Char('g') | KeyCode::Char('/') => {
                 self.mode = Mode::EditingAddress;
                 self.address_input = self.tab().address_bar.clone();
                 self.address_cursor = self.address_input.chars().count();
+                if let Some(ref path) = self.bookmarks_path
+                    && let Ok(list) = storage::load_bookmarks(path)
+                {
+                    self.bookmarks_cache = list;
+                }
+                self.update_address_suggestions();
                 self.link_number_buf.clear();
-                self.status_message = "Edycja adresu: Enter ładuje/szuka, Esc anuluje.".to_string();
+                self.status_message =
+                    "Edycja adresu: Tab uzupełnia, Enter ładuje/szuka, Esc anuluje.".to_string();
             }
             KeyCode::Tab => self.select_next_target(),
             KeyCode::BackTab => self.select_prev_target(),
@@ -1625,7 +2216,15 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
+                self.address_suggestions.clear();
+                self.suggestion_index = None;
                 self.status_message = "Anulowano edycję adresu.".to_string();
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                self.cycle_address_suggestion(true);
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.cycle_address_suggestion(false);
             }
             KeyCode::Enter => {
                 if let Some(query) = parse_yt_command(&self.address_input).map(str::to_owned) {
@@ -1634,12 +2233,16 @@ impl App {
                             "Błąd: Podaj frazę po :yt (np. :yt rust)".to_string();
                     } else {
                         self.mode = Mode::Normal;
+                        self.address_suggestions.clear();
+                        self.suggestion_index = None;
                         self.start_youtube_search(query);
                     }
                 } else {
                     match net::parse_address_or_search(&self.address_input) {
                         Ok(url) => {
                             self.mode = Mode::Normal;
+                            self.address_suggestions.clear();
+                            self.suggestion_index = None;
                             self.open_url(url);
                         }
                         Err(err) => {
@@ -1673,17 +2276,20 @@ impl App {
                     let byte_idx = char_to_byte_idx(&self.address_input, remove_idx);
                     self.address_input.remove(byte_idx);
                     self.address_cursor = remove_idx;
+                    self.update_address_suggestions();
                 }
             }
             KeyCode::Delete => {
                 if self.address_cursor < char_len {
                     let byte_idx = char_to_byte_idx(&self.address_input, self.address_cursor);
                     self.address_input.remove(byte_idx);
+                    self.update_address_suggestions();
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.address_input.clear();
                 self.address_cursor = 0;
+                self.update_address_suggestions();
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1692,6 +2298,7 @@ impl App {
                 let byte_idx = char_to_byte_idx(&self.address_input, self.address_cursor);
                 self.address_input.insert(byte_idx, c);
                 self.address_cursor += 1;
+                self.update_address_suggestions();
             }
             _ => {}
         }
@@ -1795,10 +2402,36 @@ fn is_sole_text_input(form: &Form, field_idx: usize) -> bool {
         == 1
 }
 
+fn match_suggestion_rank(query_lower: &str, url: &str, title: &str) -> Option<u8> {
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    let url_lower = url.to_lowercase();
+    let stripped = url_lower
+        .strip_prefix("https://")
+        .or_else(|| url_lower.strip_prefix("http://"))
+        .unwrap_or(&url_lower);
+    let no_www = stripped.strip_prefix("www.").unwrap_or(stripped);
+
+    if url_lower.starts_with(query_lower)
+        || stripped.starts_with(query_lower)
+        || no_www.starts_with(query_lower)
+    {
+        return Some(0);
+    }
+    if url_lower.contains(query_lower) {
+        return Some(1);
+    }
+    if title.to_lowercase().contains(query_lower) {
+        return Some(2);
+    }
+    None
+}
+
 fn build_help_page() -> Page {
     let url = Url::parse(HELP_PAGE_URL).expect("valid static help URL");
     let items = [
-        ("g /", "Edycja adresu, zapytania lub :yt <fraza>"),
+        ("g /", "Edycja adresu, zapytania lub :yt <fraza> (Tab uzupełnia z historii i zakładek)"),
         ("f / Ctrl+F", "Szukanie tekstu na stronie (n/N kolejne/poprzednie, Esc kończy)"),
         ("r", "Przełącz tryb samej treści"),
         ("m", "Włącz / wyłącz przechwytywanie myszy (zaznaczanie tekstu)"),
@@ -1807,7 +2440,9 @@ fn build_help_page() -> Page {
         ("0-9 + Enter", "Otwarcie linku, obrazu lub pola po numerze"),
         ("Enter", "Otwarcie wybranego linku, obrazu lub edycja/wysłanie pola"),
         ("j / k / strzałki", "Przewijanie w dół / w górę (Spacja/PgDn/PgUp/Home/G)"),
-        ("h / l / Backspace", "Historia wstecz / naprzód"),
+        ("h / l / Backspace", "Historia karty wstecz / naprzód"),
+        ("H / c", "Trwała historia przeglądania / wyczyść historię (z potwierdzeniem)"),
+        ("D / X", "Pobierz wybrany link (lub obraz) / anuluj trwające pobieranie"),
         ("t / x / [ / ]", "Nowa karta / zamknij kartę / poprzednia / następna karta"),
         ("b / B / d", "Dodaj zakładkę / lista zakładek / usuń zaznaczoną zakładkę"),
         ("J", "Przełącz silnik HTML / Firefox JS"),
@@ -1930,7 +2565,7 @@ mod tests {
                 request_id: 2,
                 replace_current: false,
                 from_post: false,
-                result: Ok(Page {
+                outcome: LoadOutcome::Page(Page {
                     url: url_new.clone(),
                     title: "new".to_string(),
                     blocks: vec![Block::Preformatted("new body".to_string())],
@@ -1945,7 +2580,7 @@ mod tests {
                 request_id: 1,
                 replace_current: false,
                 from_post: false,
-                result: Ok(Page {
+                outcome: LoadOutcome::Page(Page {
                     url: url_old,
                     title: "old".to_string(),
                     blocks: vec![Block::Preformatted("old body".to_string())],
@@ -1979,7 +2614,7 @@ mod tests {
                 request_id: 1,
                 replace_current: false,
                 from_post: false,
-                result: Err("timeout".to_string()),
+                outcome: LoadOutcome::Error("timeout".to_string()),
             })
             .unwrap();
 
@@ -2268,7 +2903,7 @@ mod tests {
                 request_id: 10,
                 replace_current: false,
                 from_post: false,
-                result: Ok(sample_page("https://tab1.example/next", "Tab1Next")),
+                outcome: LoadOutcome::Page(sample_page("https://tab1.example/next", "Tab1Next")),
             })
             .unwrap();
         app.poll_loads();
@@ -2798,5 +3433,249 @@ mod tests {
         // Toggle mouse capture back on with 'm'.
         app.handle_key(key(KeyCode::Char('m')));
         assert!(app.mouse_capture);
+    }
+
+    #[test]
+    fn persistent_history_records_filters_opens_clears_and_protects_corrupted_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_path = tmp.path().join("history");
+        let mut app = App::new(Arc::new(DummyEngine)).with_history_path(history_path.clone());
+        let tab_id = app.tab().id;
+
+        // 1. Normal GET load with userinfo -> saved without userinfo.
+        app.tab_mut().active_request_id = Some(1);
+        app.tab_mut().loading = true;
+        app.tx
+            .send(LoadResult {
+                tab_id,
+                request_id: 1,
+                replace_current: false,
+                from_post: false,
+                outcome: LoadOutcome::Page(sample_page(
+                    "https://user:pass@example.com/secret",
+                    "Sekret",
+                )),
+            })
+            .unwrap();
+        app.poll_loads();
+
+        // 2. POST result -> must NOT be saved to persistent history.
+        app.tab_mut().active_request_id = Some(2);
+        app.tab_mut().loading = true;
+        app.tx
+            .send(LoadResult {
+                tab_id,
+                request_id: 2,
+                replace_current: false,
+                from_post: true,
+                outcome: LoadOutcome::Page(sample_page("https://example.com/post-result", "Post")),
+            })
+            .unwrap();
+        app.poll_loads();
+
+        // 3. Internal help page -> must NOT be saved to persistent history.
+        app.handle_key(key(KeyCode::Char('?')));
+
+        let saved = storage::load_history(&history_path).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].url.as_str(), "https://example.com/secret");
+
+        // Open history page with 'H'.
+        app.handle_key(key(KeyCode::Char('H')));
+        assert_eq!(app.current_page().unwrap().url.as_str(), HISTORY_PAGE_URL);
+
+        // Press 'c' -> asks for confirmation; 'n' cancels.
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.mode, Mode::Confirming);
+        assert!(app.status_message.contains("[t/n]"));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(storage::load_history(&history_path).unwrap().len(), 1);
+
+        // Press 'c' then 't' -> clears history on disk and refreshes page.
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(storage::load_history(&history_path).unwrap().is_empty());
+
+        // Corrupted file at startup -> visible error and NOT overwritten on new visits.
+        fs::write(&history_path, b"corrupt-json").unwrap();
+        let mut app2 = App::new(Arc::new(DummyEngine)).with_history_path(history_path.clone());
+        assert!(app2.status_message.contains("Uszkodzony plik historii"));
+        let tab2_id = app2.tab().id;
+        app2.tab_mut().active_request_id = Some(1);
+        app2.tx
+            .send(LoadResult {
+                tab_id: tab2_id,
+                request_id: 1,
+                replace_current: false,
+                from_post: false,
+                outcome: LoadOutcome::Page(sample_page("https://example.com/new", "New")),
+            })
+            .unwrap();
+        app2.poll_loads();
+        assert_eq!(fs::read_to_string(&history_path).unwrap(), "corrupt-json");
+    }
+
+    #[test]
+    fn address_bar_suggests_from_bookmarks_and_history_and_tab_completes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bm_path = tmp.path().join("bookmarks");
+        let hist_path = tmp.path().join("history");
+
+        storage::save_bookmarks(
+            &bm_path,
+            &[Bookmark {
+                title: "Rust Lang".into(),
+                url: Url::parse("https://www.rust-lang.org/").unwrap(),
+            }],
+        )
+        .unwrap();
+        storage::save_history(
+            &hist_path,
+            &[
+                HistoryRecord {
+                    title: "Rust Docs".into(),
+                    url: Url::parse("https://docs.rs/").unwrap(),
+                },
+                HistoryRecord {
+                    title: "Rust Duplicate".into(),
+                    url: Url::parse("https://www.rust-lang.org/").unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut app = App::new(Arc::new(DummyEngine))
+            .with_bookmarks_path(bm_path)
+            .with_history_path(hist_path);
+
+        app.handle_key(key(KeyCode::Char('g')));
+        for c in "rust".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        // Deduplicated: rust-lang.org (bookmark, prefix match) + docs.rs (title match).
+        assert_eq!(app.address_suggestions.len(), 2);
+        assert_eq!(app.address_suggestions[0].url, "https://www.rust-lang.org/");
+        assert!(app.address_suggestions[0].is_bookmark);
+        assert_eq!(app.address_suggestions[1].url, "https://docs.rs/");
+
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.address_input, "https://www.rust-lang.org/");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.address_input, "https://docs.rs/");
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.address_input, "https://www.rust-lang.org/");
+    }
+
+    #[test]
+    fn download_prompt_selected_link_and_cancel_cleanup() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. Probe for 'D' on selected link
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"doc.pdf\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPDF!",
+                );
+            }
+            // 2. Actual download after 't'
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPDF!",
+                );
+            }
+            // 3. Slow streaming download that will be cancelled with 'X'
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n",
+                );
+                for _ in 0..50 {
+                    if s.write_all(&[b'A'; 1024]).is_err() {
+                        break;
+                    }
+                    let _ = s.flush();
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(HttpClient::new().unwrap());
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.set_downloader(client, Some(tmp.path().to_path_buf()));
+
+        let dl_url = Url::parse(&format!("http://{addr}/files/doc.pdf")).unwrap();
+        app.tab_mut().push_history_page(Page {
+            url: Url::parse(&format!("http://{addr}/")).unwrap(),
+            title: "Index".into(),
+            blocks: vec![Block::Paragraph(vec![Span::Link {
+                text: "Pobierz PDF".into(),
+                url: dl_url.clone(),
+            }])],
+            reader_blocks: None,
+            forms: Vec::new(),
+        });
+        app.ensure_layout(60);
+
+        // Select link #1 and press 'D' -> probes and asks t/n.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('D')));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.mode != Mode::Confirming && Instant::now() < deadline {
+            app.poll_loads();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.mode, Mode::Confirming);
+        assert!(app.status_message.contains("doc.pdf"));
+        assert!(app.status_message.contains("4 B"));
+
+        // Confirm with 't' -> downloads to temp dir.
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(app.mode, Mode::Normal);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.active_download.is_some() && Instant::now() < deadline {
+            app.poll_loads();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.active_download.is_none());
+        assert!(app.status_message.contains("Pobrano:"));
+        assert_eq!(fs::read(tmp.path().join("doc.pdf")).unwrap(), b"PDF!");
+
+        // Trigger slow download via LoadOutcome::Download, confirm 't', then cancel with 'X'.
+        let slow_offer = DownloadOffer {
+            url: Url::parse(&format!("http://{addr}/slow.bin")).unwrap(),
+            filename: "slow.bin".into(),
+            content_length: Some(1_000_000),
+            content_type: "application/octet-stream".into(),
+        };
+        app.prompt_download(slow_offer);
+        assert_eq!(app.mode, Mode::Confirming);
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(app.active_download.is_some());
+
+        thread::sleep(Duration::from_millis(40));
+        app.handle_key(key(KeyCode::Char('X')));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.active_download.is_some() && Instant::now() < deadline {
+            app.poll_loads();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.active_download.is_none());
+        assert!(app.status_message.contains("Anulowano pobieranie"));
+        assert!(!tmp.path().join("slow.bin").exists());
+
+        let _ = server.join();
     }
 }

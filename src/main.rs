@@ -135,6 +135,8 @@ fn main() -> ExitCode {
 
     let signals = register_termination_signals();
     let bookmarks_path = storage::default_bookmarks_path().ok();
+    let history_path = storage::default_history_path().ok();
+    let download_dir = net::default_download_dir().ok();
 
     let mut app = App::with_engines(
         Arc::clone(&static_engine) as Arc<dyn crate::engine::Engine>,
@@ -142,6 +144,8 @@ fn main() -> ExitCode {
         cli.js_mode,
         bookmarks_path,
     );
+    app.set_history_path(history_path);
+    app.set_downloader(static_engine.client(), download_dir);
     if let Some(url) = initial_url {
         app.open_url(url);
     }
@@ -162,6 +166,7 @@ fn main() -> ExitCode {
     }
 
     let run_result = run_loop(&mut terminal, &mut app, video_mode, &term_env, &signals);
+    app.cancel_active_download_for_exit();
     restore_terminal();
     firefox_engine.shutdown();
 

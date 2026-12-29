@@ -16,19 +16,23 @@ const EMPTY_PAGE_MESSAGE: &str =
     "Nie znaleziono treści do wyświetlenia. Strona może wymagać JavaScriptu.";
 
 pub struct StaticHtml {
-    client: HttpClient,
+    client: Arc<HttpClient>,
 }
 
 impl StaticHtml {
     #[cfg(test)]
     pub fn new() -> Result<Self, EngineError> {
-        let client = HttpClient::new()?;
+        let client = Arc::new(HttpClient::new()?);
         Ok(Self { client })
     }
 
     pub fn with_cookies(cookies: Arc<CookieJar>) -> Result<Self, EngineError> {
-        let client = HttpClient::with_cookies(cookies)?;
+        let client = Arc::new(HttpClient::with_cookies(cookies)?);
         Ok(Self { client })
+    }
+
+    pub fn client(&self) -> Arc<HttpClient> {
+        Arc::clone(&self.client)
     }
 
     pub fn save_cookies(&self, path: &Path) -> Result<(), EngineError> {
@@ -322,7 +326,10 @@ impl DomWalker {
                             !is_root && is_reader_include(&tag, el, self.reader_strategy);
                         let enters_exclude = !is_root
                             && !enters_include
-                            && is_reader_exclude(&tag, el, self.reader_strategy);
+                            && (is_reader_exclude(&tag, el, self.reader_strategy)
+                                || (matches!(tag.as_str(), "ul" | "ol")
+                                    && ElementRef::wrap(node_ref)
+                                        .is_some_and(is_language_link_list)));
 
                         if enters_include || enters_exclude {
                             if self.can_flush_inline_at_reader_boundary() {
@@ -1211,6 +1218,21 @@ fn has_typical_menu_hint(el: &scraper::node::Element) -> bool {
         "site-footer",
         "cookie-banner",
         "cookie-notice",
+        "p-lang",
+        "p-lang-btn",
+        "mw-portlet-lang",
+        "interlanguage-link",
+        "vector-dropdown",
+        "vector-dropdown-content",
+        "vector-menu-content",
+        "vector-menu-content-list",
+        "vector-page-toolbar",
+        "lang-list",
+        "language-list",
+        "language-switcher",
+        "lang-switcher",
+        "lang-menu",
+        "language-menu",
     ];
 
     if let Some(id) = el.attr("id") {
@@ -1227,6 +1249,37 @@ fn has_typical_menu_hint(el: &scraper::node::Element) -> bool {
         return true;
     }
     false
+}
+
+/// Detects `<ul>`/`<ol>` language switcher lists (e.g. Wikipedia interlanguage lists)
+/// where at least 3 links exist and at least 80% carry `hreflang` or `lang`.
+fn is_language_link_list(list_el: ElementRef<'_>) -> bool {
+    let mut total_links = 0usize;
+    let mut lang_links = 0usize;
+    let mut stack: Vec<_> = list_el.children().collect();
+
+    while let Some(node) = stack.pop() {
+        if let Node::Element(el) = node.value() {
+            let tag = el.name();
+            if tag.eq_ignore_ascii_case("a") {
+                total_links += 1;
+                if el.attr("hreflang").is_some()
+                    || (el.attr("lang").is_some() && el.attr("href").is_some())
+                {
+                    lang_links += 1;
+                }
+                continue;
+            }
+            if tag.eq_ignore_ascii_case("script") || tag.eq_ignore_ascii_case("style") {
+                continue;
+            }
+            for child in node.children() {
+                stack.push(child);
+            }
+        }
+    }
+
+    total_links >= 3 && lang_links * 5 >= total_links * 4
 }
 
 fn has_meaningful_blocks(blocks: &[Block]) -> bool {
@@ -1739,5 +1792,49 @@ mod tests {
         assert_eq!(reader_fields, vec![(1, 1), (1, 2)]);
         assert_eq!(page.forms[1].fields[0].value, "abc");
         assert_eq!(page.forms[1].fields[1].value, "jan");
+    }
+
+    #[test]
+    fn reader_mode_hides_wikipedia_and_generic_language_lists() {
+        let wiki_html = r#"
+        <html><body>
+          <main id="content" class="mw-body">
+            <header class="mw-body-header vector-page-titlebar">
+              <h1 id="firstHeading">Rust (język programowania)</h1>
+              <div id="p-lang-btn" class="vector-dropdown mw-portlet mw-portlet-lang">
+                <div class="vector-dropdown-content">
+                  <ul class="vector-menu-content-list">
+                    <li class="interlanguage-link"><a href="https://de.wikipedia.org/wiki/Rust" lang="de" hreflang="de">Deutsch</a></li>
+                    <li class="interlanguage-link"><a href="https://en.wikipedia.org/wiki/Rust" lang="en" hreflang="en">English</a></li>
+                    <li class="interlanguage-link"><a href="https://fr.wikipedia.org/wiki/Rust" lang="fr" hreflang="fr">Français</a></li>
+                  </ul>
+                </div>
+              </div>
+            </header>
+            <ul class="plain-langs">
+              <li><a href="https://es.example.org/rust" hreflang="es">Español</a></li>
+              <li><a href="https://it.example.org/rust" hreflang="it">Italiano</a></li>
+              <li><a href="https://ja.example.org/rust" hreflang="ja">日本語</a></li>
+            </ul>
+            <p>Rust to język programowania skupiony na bezpieczeństwie pamięci.</p>
+            <ul>
+              <li><a href="/a">Dokumentacja</a></li>
+              <li><a href="/b">Społeczność</a></li>
+              <li><a href="/c">Narzędzia</a></li>
+            </ul>
+          </main>
+        </body></html>
+        "#;
+
+        let page = parse_html(wiki_html, &base_url());
+        let reader = page.reader_blocks.as_ref().expect("reader blocks");
+        let text = format!("{reader:?}");
+        assert!(text.contains("Rust (język programowania)"));
+        assert!(text.contains("bezpieczeństwie pamięci"));
+        assert!(text.contains("Dokumentacja"));
+        assert!(!text.contains("Deutsch"));
+        assert!(!text.contains("English"));
+        assert!(!text.contains("Español"));
+        assert!(!text.contains("Italiano"));
     }
 }
