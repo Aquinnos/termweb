@@ -360,7 +360,8 @@ fn play_with_suspended_tui(
     terminal.clear()?;
 
     // Discard any key presses buffered while mpv owned the terminal.
-    while event::poll(Duration::ZERO)? {
+    // A zero timeout never reads from the tty with `use-dev-tty`.
+    while event::poll(Duration::from_millis(1))? {
         let _ = event::read()?;
     }
 
