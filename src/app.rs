@@ -45,7 +45,8 @@ struct CachedLayout {
 }
 
 pub struct App {
-    engine: Arc<dyn Engine>,
+    static_engine: Arc<dyn Engine>,
+    js_engine: Arc<dyn Engine>,
     tx: mpsc::Sender<LoadResult>,
     rx: mpsc::Receiver<LoadResult>,
     next_request_id: u64,
@@ -57,6 +58,7 @@ pub struct App {
     cached_layout: Option<CachedLayout>,
 
     pub mode: Mode,
+    pub js_mode: bool,
     pub address_bar: String,
     pub address_input: String,
     pub scroll: usize,
@@ -71,10 +73,20 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(engine: Arc<dyn Engine>) -> Self {
+        Self::with_engines(Arc::clone(&engine), engine, false)
+    }
+
+    pub fn with_engines(
+        static_engine: Arc<dyn Engine>,
+        js_engine: Arc<dyn Engine>,
+        js_mode: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            engine,
+            static_engine,
+            js_engine,
             tx,
             rx,
             next_request_id: 0,
@@ -84,6 +96,7 @@ impl App {
             page_id: 0,
             cached_layout: None,
             mode: Mode::Normal,
+            js_mode,
             address_bar: String::new(),
             address_input: String::new(),
             scroll: 0,
@@ -147,12 +160,29 @@ impl App {
         self.address_bar = display_url.clone();
         self.status_message = format!("Ładowanie: {display_url}");
 
-        let engine = Arc::clone(&self.engine);
+        let engine = if self.js_mode {
+            Arc::clone(&self.js_engine)
+        } else {
+            Arc::clone(&self.static_engine)
+        };
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = engine.load(&url).map_err(|err| err.to_string());
             let _ = tx.send(LoadResult { request_id, result });
         });
+    }
+
+    pub fn toggle_js_mode(&mut self) {
+        self.js_mode = !self.js_mode;
+        if let Some(url) = self.current_page().map(|p| p.url.clone()) {
+            self.start_load(url);
+        } else {
+            self.status_message = if self.js_mode {
+                "Przełączono silnik na Firefox (JS).".to_string()
+            } else {
+                "Przełączono silnik na statyczny HTML.".to_string()
+            };
+        }
     }
 
     pub fn start_youtube_search(&mut self, query: String) {
@@ -347,6 +377,7 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('J') => self.toggle_js_mode(),
             KeyCode::Char('g') | KeyCode::Char('/') => {
                 self.mode = Mode::EditingAddress;
                 self.address_input = self.address_bar.clone();
@@ -787,6 +818,49 @@ mod tests {
         assert_eq!(parse_yt_command(":yt   "), Some(""));
         assert_eq!(parse_yt_command(":ytube foo"), None);
         assert_eq!(parse_yt_command("https://example.com"), None);
+    }
+
+    #[test]
+    fn toggle_js_mode_switches_engine_and_reloads_current_page() {
+        struct TaggedEngine(&'static str);
+        impl Engine for TaggedEngine {
+            fn load(&self, url: &Url) -> Result<Page, EngineError> {
+                Ok(Page {
+                    url: url.clone(),
+                    title: self.0.to_string(),
+                    blocks: vec![Block::Preformatted(self.0.to_string())],
+                })
+            }
+        }
+
+        let mut app = App::with_engines(
+            Arc::new(TaggedEngine("static")),
+            Arc::new(TaggedEngine("firefox")),
+            false,
+        );
+        assert!(!app.js_mode);
+
+        // Toggle with no page loaded yet: updates mode & status without starting a load.
+        app.handle_key(key(KeyCode::Char('J')));
+        assert!(app.js_mode);
+        assert!(!app.loading);
+        assert!(app.status_message.contains("Firefox"));
+
+        // Toggle back to static and push a page, then press J to reload with Firefox engine.
+        app.handle_key(key(KeyCode::Char('J')));
+        assert!(!app.js_mode);
+        app.push_history_page(sample_page("https://example.com/", "Initial"));
+
+        app.handle_key(key(KeyCode::Char('J')));
+        assert!(app.js_mode);
+        assert!(app.loading);
+
+        // Wait for background thread to deliver the Firefox-tagged page.
+        let msg = app.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        app.tx.send(msg).unwrap();
+        app.poll_loads();
+        assert!(!app.loading);
+        assert_eq!(app.current_page().unwrap().title, "firefox");
     }
 
     #[test]

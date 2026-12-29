@@ -11,9 +11,9 @@ use url::{Url, form_urlencoded};
 
 use crate::sanitize::sanitize_inline;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 10;
-const MAX_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB after decompression
+pub(crate) const MAX_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB after decompression
 const DEFAULT_SEARCH_TEMPLATE: &str = "https://lite.duckduckgo.com/lite/?q={}";
 const SEARCH_ENV_VAR: &str = "TERMWEB_SEARCH";
 

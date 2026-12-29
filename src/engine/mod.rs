@@ -1,3 +1,4 @@
+pub mod firefox;
 pub mod static_html;
 
 use std::fmt;
@@ -42,6 +43,7 @@ pub struct Page {
 #[derive(Debug)]
 pub enum EngineError {
     Net(NetError),
+    Browser(String),
     #[allow(dead_code)] // Reserved for engine-specific parse errors.
     Parse(String),
 }
@@ -50,6 +52,7 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EngineError::Net(err) => write!(f, "{err}"),
+            EngineError::Browser(msg) => write!(f, "Firefox: {}", sanitize_inline(msg)),
             EngineError::Parse(msg) => write!(f, "Błąd parsowania strony: {}", sanitize_inline(msg)),
         }
     }

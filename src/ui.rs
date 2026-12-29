@@ -169,9 +169,14 @@ fn segment_style(
 
 fn render_status_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::Rect) {
     let status = sanitize_inline(&app.status_message);
-    let prefix = if app.loading { "[ŁADOWANIE] " } else { "" };
+    let engine_badge = if app.js_mode {
+        "[Firefox JS]"
+    } else {
+        "[HTML]"
+    };
+    let loading_badge = if app.loading { " [ŁADOWANIE]" } else { "" };
     let text = format!(
-        "{prefix}{status}  |  g// adres | Tab/S-Tab link | Enter/nr otwórz | h/l historia | j/k przewijanie | q wyjście"
+        "{engine_badge}{loading_badge} {status}  |  g// adres | J tryb JS | Tab/S-Tab link | Enter/nr otwórz | h/l historia | j/k przewijanie | q wyjście"
     );
 
     let widget = Paragraph::new(text).style(Style::default().fg(Color::Black).bg(Color::Gray));

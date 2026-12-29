@@ -10,6 +10,7 @@ mod youtube;
 use std::io;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::cursor;
@@ -19,15 +20,17 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_ra
 use url::Url;
 
 use crate::app::App;
+use crate::engine::firefox::FirefoxEngine;
 use crate::engine::static_html::StaticHtml;
 use crate::media::{MediaError, MediaKind, TermEnv, VideoMode};
 use crate::sanitize::sanitize_inline;
 
-const USAGE: &str = "Użycie: termweb [--video drm|kitty|sixel|tct] [adres]";
+const USAGE: &str = "Użycie: termweb [--video drm|kitty|sixel|tct] [--js] [adres]";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
     video_mode: Option<VideoMode>,
+    js_mode: bool,
     initial_address: Option<String>,
 }
 
@@ -70,6 +73,11 @@ where
             continue;
         }
 
+        if !positional_only && arg == "--js" {
+            parsed.js_mode = true;
+            continue;
+        }
+
         if !positional_only && arg.starts_with('-') {
             return Err(format!("Nieznana opcja: {}\n{USAGE}", sanitize_inline(arg)));
         }
@@ -109,7 +117,7 @@ fn main() -> ExitCode {
     let term_env = TermEnv::from_env();
     let video_mode = media::detect_mode(cli.video_mode, &term_env);
 
-    let engine = match StaticHtml::new() {
+    let static_engine = match StaticHtml::new() {
         Ok(engine) => Arc::new(engine),
         Err(err) => {
             eprintln!(
@@ -119,16 +127,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let firefox_engine = Arc::new(FirefoxEngine::new());
 
-    let mut app = App::new(engine);
+    let terminate_flag = register_termination_signals();
+
+    let mut app = App::with_engines(
+        static_engine,
+        Arc::clone(&firefox_engine) as Arc<dyn crate::engine::Engine>,
+        cli.js_mode,
+    );
     if let Some(url) = initial_url {
         app.open_url(url);
     }
 
     // ratatui::init() installs a panic hook that calls ratatui::restore().
     let mut terminal = ratatui::init();
-    let run_result = run_loop(&mut terminal, &mut app, video_mode, &term_env);
+    let run_result = run_loop(&mut terminal, &mut app, video_mode, &term_env, &terminate_flag);
     ratatui::restore();
+    firefox_engine.shutdown();
 
     if let Err(err) = run_result {
         eprintln!("Błąd terminala: {}", sanitize_inline(&err.to_string()));
@@ -143,8 +159,13 @@ fn run_loop(
     app: &mut App,
     video_mode: VideoMode,
     term_env: &TermEnv,
+    terminate_flag: &AtomicBool,
 ) -> io::Result<()> {
     loop {
+        if terminate_flag.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
         app.poll_loads();
 
         if let Some(pending) = app.take_pending_play() {
@@ -154,6 +175,7 @@ fn run_loop(
                 pending.kind,
                 video_mode,
                 term_env,
+                terminate_flag,
             )?;
             app.finish_play(&pending.url, play_result);
         }
@@ -178,12 +200,15 @@ fn play_with_suspended_tui(
     kind: MediaKind,
     mode: VideoMode,
     env: &TermEnv,
+    terminate_flag: &AtomicBool,
 ) -> io::Result<Result<(), MediaError>> {
     let mut stdout = io::stdout();
     disable_raw_mode()?;
     execute!(stdout, LeaveAlternateScreen, cursor::Show)?;
 
     let play_result = run_with_caught_sigint(|| media::play(url, kind, mode, env));
+    // Ctrl+C while mpv owns the terminal stops mpv, not termweb.
+    terminate_flag.store(false, Ordering::Relaxed);
 
     execute!(stdout, EnterAlternateScreen)?;
     enable_raw_mode()?;
@@ -195,6 +220,19 @@ fn play_with_suspended_tui(
     }
 
     Ok(play_result)
+}
+
+#[cfg(unix)]
+fn register_termination_signals() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&flag));
+    flag
+}
+
+#[cfg(not(unix))]
+fn register_termination_signals() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
 }
 
 /// Catches SIGINT in termweb for the duration of `f` using a custom signal
@@ -234,6 +272,7 @@ mod tests {
             parse_args(["https://example.com"]).unwrap(),
             CliArgs {
                 video_mode: None,
+                js_mode: false,
                 initial_address: Some("https://example.com".to_owned()),
             }
         );
@@ -245,6 +284,7 @@ mod tests {
             parse_args(["--video", "kitty", "https://example.com"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Kitty),
+                js_mode: false,
                 initial_address: Some("https://example.com".to_owned()),
             }
         );
@@ -252,6 +292,7 @@ mod tests {
             parse_args(["https://example.com", "--video=tct"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Tct),
+                js_mode: false,
                 initial_address: Some("https://example.com".to_owned()),
             }
         );
@@ -259,6 +300,7 @@ mod tests {
             parse_args(["--video", "drm"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Drm),
+                js_mode: false,
                 initial_address: None,
             }
         );
@@ -266,7 +308,16 @@ mod tests {
             parse_args(["--video=sixel"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Sixel),
+                js_mode: false,
                 initial_address: None,
+            }
+        );
+        assert_eq!(
+            parse_args(["--js", "https://example.com"]).unwrap(),
+            CliArgs {
+                video_mode: None,
+                js_mode: true,
+                initial_address: Some("https://example.com".to_owned()),
             }
         );
     }
