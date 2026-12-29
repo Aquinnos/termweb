@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::cursor;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use url::Url;
@@ -150,9 +150,19 @@ fn main() -> ExitCode {
     }
 
     // ratatui::init() installs a panic hook that calls ratatui::restore().
+    // Wrap it so mouse capture is also disabled on panic before leaving the alternate screen.
     let mut terminal = ratatui::init();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+        prev_hook(info);
+    }));
+    if app.mouse_capture {
+        let _ = execute!(io::stdout(), EnableMouseCapture);
+    }
+
     let run_result = run_loop(&mut terminal, &mut app, video_mode, &term_env, &signals);
-    ratatui::restore();
+    restore_terminal();
     firefox_engine.shutdown();
 
     if let Some(ref path) = cookies_save_path
@@ -191,6 +201,11 @@ fn load_initial_cookies() -> (Arc<CookieJar>, Option<std::path::PathBuf>, Option
     }
 }
 
+fn restore_terminal() {
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+}
+
 fn run_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
@@ -198,6 +213,8 @@ fn run_loop(
     term_env: &TermEnv,
     signals: &Signals,
 ) -> io::Result<()> {
+    let mut mouse_enabled = app.mouse_capture;
+
     loop {
         if signals.terminate.load(Ordering::Relaxed) || signals.interrupt.load(Ordering::Relaxed) {
             return Ok(());
@@ -213,6 +230,7 @@ fn run_loop(
                 video_mode,
                 term_env,
                 &signals.interrupt,
+                mouse_enabled,
             )?;
             app.finish_play(&pending.url, play_result);
         }
@@ -222,6 +240,7 @@ fn run_loop(
         match event::poll(Duration::from_millis(50)) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) => app.handle_key(key),
+                Ok(Event::Mouse(mouse)) => app.handle_mouse(mouse),
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
@@ -229,6 +248,16 @@ fn run_loop(
             Ok(false) => {}
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
+        }
+
+        if app.mouse_capture != mouse_enabled {
+            let mut stdout = io::stdout();
+            if app.mouse_capture {
+                execute!(stdout, EnableMouseCapture)?;
+            } else {
+                execute!(stdout, DisableMouseCapture)?;
+            }
+            mouse_enabled = app.mouse_capture;
         }
 
         if app.should_quit {
@@ -244,8 +273,12 @@ fn play_with_suspended_tui(
     mode: VideoMode,
     env: &TermEnv,
     interrupt: &AtomicBool,
+    mouse_enabled: bool,
 ) -> io::Result<Result<(), MediaError>> {
     let mut stdout = io::stdout();
+    if mouse_enabled {
+        execute!(stdout, DisableMouseCapture)?;
+    }
     disable_raw_mode()?;
     execute!(stdout, LeaveAlternateScreen, cursor::Show)?;
 
@@ -257,6 +290,9 @@ fn play_with_suspended_tui(
 
     execute!(stdout, EnterAlternateScreen)?;
     enable_raw_mode()?;
+    if mouse_enabled {
+        execute!(stdout, EnableMouseCapture)?;
+    }
     terminal.clear()?;
 
     // Discard any key presses buffered while mpv owned the terminal.

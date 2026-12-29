@@ -6,10 +6,13 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Mode};
-use crate::layout::{SegmentStyle, TargetKind};
+use crate::layout::{LaidOutLine, SearchMatch, SegmentStyle, Target, TargetKind};
 use crate::sanitize::sanitize_inline;
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App) {
+    app.hit_map.tab_bar_y = None;
+    app.hit_map.tab_ranges.clear();
+
     if app.tab_count() > 1 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -41,19 +44,30 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     }
 }
 
-fn render_tab_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::Rect) {
+fn render_tab_bar(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::Rect) {
     let tabs = app.tab_summaries();
     let mut spans = Vec::with_capacity(tabs.len() * 2);
+    app.hit_map.tab_bar_y = Some(area.y);
+    let mut x = area.x;
+    let right_edge = area.x.saturating_add(area.width);
 
     for (idx, tab) in tabs.iter().enumerate() {
         if idx > 0 {
             spans.push(Span::styled(" ", Style::default().bg(Color::DarkGray)));
+            x = x.saturating_add(1);
         }
         let clean_title = sanitize_inline(&tab.title);
         let short_title = truncate_for_width(&clean_title, 20);
         let loading_mark = if tab.loading { "*" } else { "" };
         let js_mark = if tab.js_mode { " [JS]" } else { "" };
         let label = format!(" {}: {short_title}{js_mark}{loading_mark} ", idx + 1);
+        let label_w = label.width() as u16;
+        let start_x = x;
+        let end_x = x.saturating_add(label_w).min(right_edge);
+        if start_x < end_x {
+            app.hit_map.tab_ranges.push((start_x, end_x, idx));
+        }
+        x = x.saturating_add(label_w);
 
         let style = if tab.active {
             Style::default()
@@ -115,6 +129,28 @@ fn render_address_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::R
         return;
     }
 
+    if app.mode == Mode::Searching {
+        let border_style = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" Szukaj na stronie [Enter: szukaj | Esc: zakończ] ")
+            .border_style(border_style);
+
+        let clean = sanitize_inline(&app.search_input);
+        let (visible_text, cursor_col) = window_around_cursor(&clean, app.search_cursor, inner_width);
+
+        let widget = Paragraph::new(visible_text.as_str()).block(block);
+        frame.render_widget(widget, area);
+
+        if area.width > 2 && area.height >= 2 {
+            let cursor_offset = cursor_col.min(inner_width.saturating_sub(1)) as u16;
+            frame.set_cursor_position(Position::new(area.x + 1 + cursor_offset, area.y + 1));
+        }
+        return;
+    }
+
     let is_editing = app.mode == Mode::EditingAddress;
     let title = if is_editing {
         " Adres, zapytanie lub :yt <fraza> [Enter: otwórz | Esc: anuluj] "
@@ -156,6 +192,10 @@ fn render_content(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::R
     let inner_width = area.width.saturating_sub(2) as usize;
     let inner_height = area.height.saturating_sub(2) as usize;
     app.viewport_height = inner_height.max(1);
+    app.hit_map.content_x = area.x.saturating_add(1);
+    app.hit_map.content_y = area.y.saturating_add(1);
+    app.hit_map.content_width = area.width.saturating_sub(2);
+    app.hit_map.content_height = area.height.saturating_sub(2);
 
     let title = match app.current_page() {
         Some(page) => {
@@ -173,33 +213,29 @@ fn render_content(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::R
     let viewport_height = app.viewport_height;
     let current_scroll = app.scroll();
 
-    let visible: Vec<Line<'static>> = if let Some(layout) = app.ensure_layout(inner_width) {
+    let _ = app.ensure_layout(inner_width);
+    let visible: Vec<Line<'static>> = if let Some(layout) = app.current_layout() {
         let total = layout.lines.len();
         let max_scroll = total.saturating_sub(viewport_height);
         let scroll = current_scroll.min(max_scroll);
+        let search_matches = app.search_matches();
+        let active_match = app.active_search_match();
 
         let rendered: Vec<Line<'static>> = layout
             .lines
             .iter()
+            .enumerate()
             .skip(scroll)
             .take(viewport_height)
-            .map(|line| {
-                let spans: Vec<Span<'static>> = line
-                    .segments
-                    .iter()
-                    .map(|seg| {
-                        let style = segment_style(
-                            seg.style,
-                            seg.target_index,
-                            selected,
-                            seg.target_index
-                                .and_then(|idx| layout.targets.get(idx))
-                                .map(|t| t.kind),
-                        );
-                        Span::styled(seg.text.clone(), style)
-                    })
-                    .collect();
-                Line::from(spans)
+            .map(|(line_idx, line)| {
+                render_line_spans(
+                    line,
+                    line_idx,
+                    &layout.targets,
+                    selected,
+                    search_matches,
+                    active_match,
+                )
             })
             .collect();
 
@@ -217,6 +253,106 @@ fn render_content(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::R
 
     let widget = Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(widget, area);
+}
+
+fn render_line_spans(
+    line: &LaidOutLine,
+    line_idx: usize,
+    targets: &[Target],
+    selected_target: Option<usize>,
+    search_matches: &[SearchMatch],
+    active_match: Option<usize>,
+) -> Line<'static> {
+    let mut line_hits: Vec<(usize, usize, bool)> = Vec::new();
+    for (match_idx, m) in search_matches.iter().enumerate() {
+        let is_active = active_match == Some(match_idx);
+        for span in &m.spans {
+            if span.line == line_idx && span.start_byte < span.end_byte {
+                line_hits.push((span.start_byte, span.end_byte, is_active));
+            }
+        }
+    }
+
+    if line_hits.is_empty() {
+        let spans: Vec<Span<'static>> = line
+            .segments
+            .iter()
+            .map(|seg| {
+                let style = segment_style(
+                    seg.style,
+                    seg.target_index,
+                    selected_target,
+                    seg.target_index
+                        .and_then(|idx| targets.get(idx))
+                        .map(|t| t.kind),
+                );
+                Span::styled(seg.text.clone(), style)
+            })
+            .collect();
+        return Line::from(spans);
+    }
+
+    line_hits.sort_by_key(|&(start, _, _)| start);
+
+    let active_hit_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::LightGreen)
+        .add_modifier(Modifier::BOLD);
+    let other_hit_style = Style::default().fg(Color::Black).bg(Color::Cyan);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut seg_start = 0usize;
+
+    for seg in &line.segments {
+        let seg_end = seg_start + seg.text.len();
+        let base_style = segment_style(
+            seg.style,
+            seg.target_index,
+            selected_target,
+            seg.target_index
+                .and_then(|idx| targets.get(idx))
+                .map(|t| t.kind),
+        );
+
+        let mut cursor = seg_start;
+        for &(hit_start, hit_end, is_active) in &line_hits {
+            if hit_end <= seg_start || hit_start >= seg_end {
+                continue;
+            }
+            let overlap_start = hit_start.max(cursor);
+            let overlap_end = hit_end.min(seg_end);
+            if overlap_start >= overlap_end {
+                continue;
+            }
+            if overlap_start > cursor {
+                spans.push(Span::styled(
+                    seg.text[cursor - seg_start..overlap_start - seg_start].to_string(),
+                    base_style,
+                ));
+            }
+            let hit_style = if is_active {
+                active_hit_style
+            } else {
+                other_hit_style
+            };
+            spans.push(Span::styled(
+                seg.text[overlap_start - seg_start..overlap_end - seg_start].to_string(),
+                hit_style,
+            ));
+            cursor = overlap_end;
+        }
+
+        if cursor < seg_end {
+            spans.push(Span::styled(
+                seg.text[cursor - seg_start..].to_string(),
+                base_style,
+            ));
+        }
+
+        seg_start = seg_end;
+    }
+
+    Line::from(spans)
 }
 
 fn segment_style(
@@ -264,8 +400,10 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::Re
 fn format_status_bar_line(app: &App, max_width: usize) -> String {
     let status = sanitize_inline(&app.status_message);
     let engine_badge = if app.js_mode() { "[JS]" } else { "[HTML]" };
+    let reader_badge = if app.reader_mode() { " [TREŚĆ]" } else { "" };
+    let mouse_badge = if app.mouse_capture { "" } else { " [MYSZ OFF]" };
     let loading_badge = if app.loading() { " [..]" } else { "" };
-    let left = format!("{engine_badge}{loading_badge} {status}");
+    let left = format!("{engine_badge}{reader_badge}{mouse_badge}{loading_badge} {status}");
     let right = " | ? pomoc | q wyjście";
 
     if max_width == 0 {

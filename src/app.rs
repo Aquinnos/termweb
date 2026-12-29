@@ -2,13 +2,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use url::Url;
 
 use crate::engine::{
     Block, Engine, FieldKind, Form, FormMethod, Page, Span, build_form_request,
 };
-use crate::layout::{PageLayout, Target, TargetKind, layout_page};
+use crate::layout::{
+    PageLayout, SearchMatch, Target, TargetKind, find_matches, layout_page_with_reader,
+};
 use crate::media::{MediaError, MediaKind};
 use crate::net;
 use crate::sanitize::sanitize_inline;
@@ -17,6 +21,7 @@ use crate::youtube;
 
 const MAX_HISTORY: usize = 50;
 const MAX_LINK_NUMBER_DIGITS: usize = 6;
+const MOUSE_SCROLL_LINES: usize = 3;
 const HELP_PAGE_URL: &str = "termweb://help";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +29,18 @@ pub enum Mode {
     Normal,
     EditingAddress,
     EditingField,
+    Searching,
+}
+
+/// Screen coordinates recorded during rendering for mouse click hit-testing.
+#[derive(Debug, Clone, Default)]
+pub struct UiHitMap {
+    pub tab_bar_y: Option<u16>,
+    pub tab_ranges: Vec<(u16, u16, usize)>,
+    pub content_x: u16,
+    pub content_y: u16,
+    pub content_width: u16,
+    pub content_height: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +86,7 @@ struct HistoryEntry {
 struct CachedLayout {
     page_id: u64,
     width: usize,
+    reader_mode: bool,
     layout: PageLayout,
 }
 
@@ -80,6 +98,11 @@ struct Tab {
     page_id: u64,
     cached_layout: Option<CachedLayout>,
     js_mode: bool,
+    reader_mode: bool,
+    search_query: Option<String>,
+    search_matches: Vec<SearchMatch>,
+    search_match_index: Option<usize>,
+    search_cache_key: Option<(u64, usize, bool)>,
     address_bar: String,
     scroll: usize,
     total_lines: usize,
@@ -97,6 +120,11 @@ impl Tab {
             page_id: 0,
             cached_layout: None,
             js_mode,
+            reader_mode: false,
+            search_query: None,
+            search_matches: Vec::new(),
+            search_match_index: None,
+            search_cache_key: None,
             address_bar: String::new(),
             scroll: 0,
             total_lines: 0,
@@ -126,6 +154,14 @@ impl Tab {
     fn invalidate_layout(&mut self) {
         self.page_id = self.page_id.wrapping_add(1);
         self.cached_layout = None;
+        self.search_cache_key = None;
+    }
+
+    fn clear_search_state(&mut self) {
+        self.search_query = None;
+        self.search_matches.clear();
+        self.search_match_index = None;
+        self.search_cache_key = None;
     }
 
     fn sync_address_bar_to_current_page(&mut self) {
@@ -173,6 +209,7 @@ impl Tab {
 
         self.history_index = Some(self.history.len() - 1);
         self.invalidate_layout();
+        self.clear_search_state();
         self.scroll = 0;
         self.selected_target = None;
         self.address_bar = display_url;
@@ -192,6 +229,7 @@ impl Tab {
             entry.selected_target = None;
         }
         self.invalidate_layout();
+        self.clear_search_state();
         self.scroll = 0;
         self.selected_target = None;
         self.address_bar = display_url;
@@ -208,6 +246,7 @@ impl Tab {
         let address_bar = sanitize_inline(entry.page.url.as_str());
 
         self.invalidate_layout();
+        self.clear_search_state();
         self.scroll = scroll;
         self.selected_target = selected_target;
         self.address_bar = address_bar;
@@ -217,20 +256,42 @@ impl Tab {
     fn ensure_layout(&mut self, width: usize) -> Option<&PageLayout> {
         let effective_width = width.max(1);
         let page_id = self.page_id;
+        let reader_mode = self.reader_mode;
         let current_page = self.current_page()?;
 
-        let cache_hit = self
-            .cached_layout
-            .as_ref()
-            .is_some_and(|c| c.page_id == page_id && c.width == effective_width);
+        let cache_hit = self.cached_layout.as_ref().is_some_and(|c| {
+            c.page_id == page_id && c.width == effective_width && c.reader_mode == reader_mode
+        });
 
         if !cache_hit {
-            let layout = layout_page(current_page, effective_width);
+            let layout = layout_page_with_reader(current_page, effective_width, reader_mode);
             self.cached_layout = Some(CachedLayout {
                 page_id,
                 width: effective_width,
+                reader_mode,
                 layout,
             });
+        }
+
+        let key = (page_id, effective_width, reader_mode);
+        if self.search_cache_key != Some(key) {
+            if let Some(ref query) = self.search_query {
+                if let Some(ref cached) = self.cached_layout {
+                    self.search_matches = find_matches(&cached.layout, query);
+                    self.search_match_index = if self.search_matches.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            self.search_match_index
+                                .map_or(0, |i| i.min(self.search_matches.len() - 1)),
+                        )
+                    };
+                }
+            } else {
+                self.search_matches.clear();
+                self.search_match_index = None;
+            }
+            self.search_cache_key = Some(key);
         }
 
         self.cached_layout.as_ref().map(|c| &c.layout)
@@ -253,11 +314,15 @@ pub struct App {
     pub mode: Mode,
     pub address_input: String,
     pub address_cursor: usize,
+    pub search_input: String,
+    pub search_cursor: usize,
     pub field_edit: Option<FieldEdit>,
     pub viewport_height: usize,
     pub link_number_buf: String,
     pub status_message: String,
     pub should_quit: bool,
+    pub mouse_capture: bool,
+    pub hit_map: UiHitMap,
     pending_play: Option<PendingPlay>,
     cookie_warning: Option<String>,
 }
@@ -289,6 +354,8 @@ impl App {
             mode: Mode::Normal,
             address_input: String::new(),
             address_cursor: 0,
+            search_input: String::new(),
+            search_cursor: 0,
             field_edit: None,
             viewport_height: 1,
             link_number_buf: String::new(),
@@ -296,6 +363,8 @@ impl App {
                 "Gotowy. Wciśnij 'g' lub '/', aby wpisać adres, zapytanie lub :yt <fraza>."
                     .to_string(),
             should_quit: false,
+            mouse_capture: true,
+            hit_map: UiHitMap::default(),
             pending_play: None,
             cookie_warning: None,
         }
@@ -350,6 +419,22 @@ impl App {
 
     pub fn js_mode(&self) -> bool {
         self.tab().js_mode
+    }
+
+    pub fn reader_mode(&self) -> bool {
+        self.tab().reader_mode
+    }
+
+    pub fn search_matches(&self) -> &[SearchMatch] {
+        &self.tab().search_matches
+    }
+
+    pub fn active_search_match(&self) -> Option<usize> {
+        self.tab().search_match_index
+    }
+
+    pub fn current_layout(&self) -> Option<&PageLayout> {
+        self.tab().cached_layout.as_ref().map(|c| &c.layout)
     }
 
     pub fn address_bar(&self) -> &str {
@@ -954,6 +1039,9 @@ impl App {
 
             match msg.result {
                 Ok(page) => {
+                    let reader_fallback = self.tabs[tab_idx].reader_mode
+                        && page.reader_blocks.is_none()
+                        && matches!(page.url.scheme(), "http" | "https");
                     let display_title = if msg.replace_current {
                         self.tabs[tab_idx].replace_current_page(page)
                     } else {
@@ -963,6 +1051,10 @@ impl App {
                         self.link_number_buf.clear();
                         if let Some(warn) = self.cookie_warning.take() {
                             self.status_message = warn;
+                        } else if reader_fallback {
+                            self.status_message = format!(
+                                "Tryb samej treści: brak wyodrębnionej treści — pokazano pełną stronę ({display_title})."
+                            );
                         } else {
                             self.status_message = format!("Załadowano: {display_title}");
                         }
@@ -1051,6 +1143,252 @@ impl App {
             Mode::Normal => self.handle_normal_key(key),
             Mode::EditingAddress => self.handle_editing_key(key),
             Mode::EditingField => self.handle_field_editing_key(key),
+            Mode::Searching => self.handle_searching_key(key),
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if !self.mouse_capture {
+            return;
+        }
+
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                if self.mode == Mode::Normal {
+                    let max_scroll = self.tab().total_lines.saturating_sub(self.viewport_height);
+                    let tab = self.tab_mut();
+                    tab.scroll = tab.scroll.saturating_add(MOUSE_SCROLL_LINES).min(max_scroll);
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if self.mode == Mode::Normal {
+                    let tab = self.tab_mut();
+                    tab.scroll = tab.scroll.saturating_sub(MOUSE_SCROLL_LINES);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.hit_map.tab_bar_y == Some(mouse.row)
+                    && let Some(&(_, _, tab_idx)) = self
+                        .hit_map
+                        .tab_ranges
+                        .iter()
+                        .find(|&&(start, end, _)| mouse.column >= start && mouse.column < end)
+                {
+                    if tab_idx < self.tabs.len() {
+                        if self.mode != Mode::Normal {
+                            self.mode = Mode::Normal;
+                            self.field_edit = None;
+                        }
+                        self.active_tab = tab_idx;
+                        self.link_number_buf.clear();
+                        self.status_message =
+                            format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
+                    }
+                    return;
+                }
+
+                if self.mode != Mode::Normal {
+                    return;
+                }
+
+                let cx = self.hit_map.content_x;
+                let cy = self.hit_map.content_y;
+                let cw = self.hit_map.content_width;
+                let ch = self.hit_map.content_height;
+
+                if mouse.column >= cx
+                    && mouse.column < cx.saturating_add(cw)
+                    && mouse.row >= cy
+                    && mouse.row < cy.saturating_add(ch)
+                {
+                    let rel_row = (mouse.row - cy) as usize;
+                    let rel_col = (mouse.column - cx) as usize;
+                    let line_idx = self.tab().scroll.saturating_add(rel_row);
+                    let clicked = self.tab().cached_layout.as_ref().and_then(|c| {
+                        let target_idx = c.layout.target_at(line_idx, rel_col)?;
+                        let target = c.layout.targets.get(target_idx)?.clone();
+                        Some((target_idx, target))
+                    });
+                    if let Some((target_idx, target)) = clicked {
+                        self.tab_mut().selected_target = Some(target_idx);
+                        self.open_target(&target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn toggle_reader_mode(&mut self) {
+        let (enabled, has_page, has_reader_blocks) = {
+            let tab = self.tab_mut();
+            tab.reader_mode = !tab.reader_mode;
+            tab.invalidate_layout();
+            tab.selected_target = None;
+            tab.scroll = 0;
+            let page = tab.current_page();
+            (
+                tab.reader_mode,
+                page.is_some(),
+                page.is_some_and(|p| p.reader_blocks.is_some()),
+            )
+        };
+        self.link_number_buf.clear();
+
+        if !enabled {
+            self.status_message = "Tryb samej treści: wyłączony.".to_string();
+        } else if has_page && !has_reader_blocks {
+            self.status_message =
+                "Tryb samej treści: brak wyodrębnionej treści — pokazano pełną stronę.".to_string();
+        } else {
+            self.status_message = "Tryb samej treści: włączony.".to_string();
+        }
+    }
+
+    pub fn toggle_mouse_capture(&mut self) {
+        self.mouse_capture = !self.mouse_capture;
+        if self.mouse_capture {
+            self.status_message = "Przechwytywanie myszy: włączone ('m' wyłącza).".to_string();
+        } else {
+            self.status_message =
+                "Przechwytywanie myszy: wyłączone (można zaznaczać tekst, 'm' włącza).".to_string();
+        }
+    }
+
+    fn start_search(&mut self) {
+        self.mode = Mode::Searching;
+        self.search_input = self.tab().search_query.clone().unwrap_or_default();
+        self.search_cursor = self.search_input.chars().count();
+        self.link_number_buf.clear();
+        self.status_message = "Szukaj na stronie: Enter szuka, Esc kończy.".to_string();
+    }
+
+    fn clear_search(&mut self) {
+        self.tab_mut().clear_search_state();
+        self.status_message = "Zakończono wyszukiwanie.".to_string();
+    }
+
+    fn ensure_search_up_to_date(&mut self) {
+        let width = self
+            .tab()
+            .cached_layout
+            .as_ref()
+            .map_or(80, |c| c.width);
+        let _ = self.tab_mut().ensure_layout(width);
+    }
+
+    fn commit_search(&mut self) {
+        self.mode = Mode::Normal;
+        if self.search_input.is_empty() {
+            self.clear_search();
+            return;
+        }
+
+        let query = self.search_input.clone();
+        {
+            let tab = self.tab_mut();
+            tab.search_query = Some(query.clone());
+            tab.search_cache_key = None;
+        }
+        self.ensure_search_up_to_date();
+
+        let first_idx = {
+            let tab = self.tab();
+            if tab.search_matches.is_empty() {
+                None
+            } else {
+                Some(
+                    tab.search_matches
+                        .iter()
+                        .position(|m| m.first_line >= tab.scroll)
+                        .unwrap_or(0),
+                )
+            }
+        };
+
+        match first_idx {
+            Some(idx) => self.jump_to_search_match(idx),
+            None => {
+                self.tab_mut().search_match_index = None;
+                self.status_message =
+                    format!("Brak trafień dla: „{}”", sanitize_inline(&query));
+            }
+        }
+    }
+
+    fn search_next(&mut self) {
+        let Some(query) = self.tab().search_query.clone() else {
+            self.status_message = "Brak aktywnego wyszukiwania (wciśnij 'f').".to_string();
+            return;
+        };
+        self.ensure_search_up_to_date();
+        let count = self.tab().search_matches.len();
+        if count == 0 {
+            self.status_message = format!("Brak trafień dla: „{}”", sanitize_inline(&query));
+            return;
+        }
+        let next = match self.tab().search_match_index {
+            Some(i) => (i + 1) % count,
+            None => 0,
+        };
+        self.jump_to_search_match(next);
+    }
+
+    fn search_prev(&mut self) {
+        let Some(query) = self.tab().search_query.clone() else {
+            self.status_message = "Brak aktywnego wyszukiwania (wciśnij 'f').".to_string();
+            return;
+        };
+        self.ensure_search_up_to_date();
+        let count = self.tab().search_matches.len();
+        if count == 0 {
+            self.status_message = format!("Brak trafień dla: „{}”", sanitize_inline(&query));
+            return;
+        }
+        let prev = match self.tab().search_match_index {
+            Some(0) | None => count - 1,
+            Some(i) => i - 1,
+        };
+        self.jump_to_search_match(prev);
+    }
+
+    fn jump_to_search_match(&mut self, idx: usize) {
+        let viewport_height = self.viewport_height;
+        let (count, query) = {
+            let tab = self.tab_mut();
+            let count = tab.search_matches.len();
+            let Some(m) = tab.search_matches.get(idx) else {
+                return;
+            };
+            let line = m.first_line;
+            let total_lines = tab
+                .cached_layout
+                .as_ref()
+                .map_or(tab.total_lines, |c| c.layout.lines.len());
+            let max_scroll = total_lines.saturating_sub(viewport_height);
+            if line < tab.scroll || line >= tab.scroll.saturating_add(viewport_height) {
+                tab.scroll = line.min(max_scroll);
+            }
+            tab.search_match_index = Some(idx);
+            (count, tab.search_query.clone().unwrap_or_default())
+        };
+
+        self.status_message = format!(
+            "Trafienie {}/{}: „{}” (n/N kolejne, Esc kończy)",
+            idx + 1,
+            count,
+            sanitize_inline(&query)
+        );
+    }
+
+    fn handle_searching_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                self.clear_search();
+            }
+            KeyCode::Enter => self.commit_search(),
+            _ => edit_line_key(&mut self.search_input, &mut self.search_cursor, key),
         }
     }
 
@@ -1062,6 +1400,11 @@ impl App {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('J') => self.toggle_js_mode(),
+            KeyCode::Char('r') => self.toggle_reader_mode(),
+            KeyCode::Char('m') => self.toggle_mouse_capture(),
+            KeyCode::Char('f') => self.start_search(),
+            KeyCode::Char('n') => self.search_next(),
+            KeyCode::Char('N') => self.search_prev(),
             KeyCode::Char('t') => self.new_tab(),
             KeyCode::Char('x') => self.close_tab(),
             KeyCode::Char('[') => self.prev_tab(),
@@ -1083,6 +1426,8 @@ impl App {
                 if !self.link_number_buf.is_empty() {
                     self.link_number_buf.clear();
                     self.status_message = "Wyczyszczono numer linku.".to_string();
+                } else if self.tab().search_query.is_some() {
+                    self.clear_search();
                 } else {
                     self.tab_mut().selected_target = None;
                 }
@@ -1454,6 +1799,10 @@ fn build_help_page() -> Page {
     let url = Url::parse(HELP_PAGE_URL).expect("valid static help URL");
     let items = [
         ("g /", "Edycja adresu, zapytania lub :yt <fraza>"),
+        ("f / Ctrl+F", "Szukanie tekstu na stronie (n/N kolejne/poprzednie, Esc kończy)"),
+        ("r", "Przełącz tryb samej treści"),
+        ("m", "Włącz / wyłącz przechwytywanie myszy (zaznaczanie tekstu)"),
+        ("Mysz", "Kółko przewija; kliknięcie otwiera link, obraz, pole lub kartę"),
         ("Tab / Shift+Tab", "Wybór kolejnego / poprzedniego linku lub pola"),
         ("0-9 + Enter", "Otwarcie linku, obrazu lub pola po numerze"),
         ("Enter", "Otwarcie wybranego linku, obrazu lub edycja/wysłanie pola"),
@@ -1481,6 +1830,7 @@ fn build_help_page() -> Page {
         url,
         title: "Pomoc".to_owned(),
         blocks,
+        reader_blocks: None,
         forms: Vec::new(),
     }
 }
@@ -1530,6 +1880,7 @@ mod tests {
                 url: url.clone(),
                 title: url.to_string(),
                 blocks: vec![Block::Preformatted("ok".to_string())],
+                reader_blocks: None,
                 forms: Vec::new(),
             })
         }
@@ -1558,6 +1909,7 @@ mod tests {
                     url: Url::parse("https://example.com/img.png").unwrap(),
                 },
             ],
+            reader_blocks: None,
             forms: Vec::new(),
         }
     }
@@ -1582,6 +1934,7 @@ mod tests {
                     url: url_new.clone(),
                     title: "new".to_string(),
                     blocks: vec![Block::Preformatted("new body".to_string())],
+                    reader_blocks: None,
                     forms: Vec::new(),
                 }),
             })
@@ -1596,6 +1949,7 @@ mod tests {
                     url: url_old,
                     title: "old".to_string(),
                     blocks: vec![Block::Preformatted("old body".to_string())],
+                    reader_blocks: None,
                     forms: Vec::new(),
                 }),
             })
@@ -1764,6 +2118,7 @@ mod tests {
                     url: Url::parse("https://example.com/4").unwrap(),
                 }]),
             ],
+            reader_blocks: None,
             forms: Vec::new(),
         };
 
@@ -1832,6 +2187,7 @@ mod tests {
                     url: url.clone(),
                     title: self.0.to_string(),
                     blocks: vec![Block::Preformatted(self.0.to_string())],
+                    reader_blocks: None,
                     forms: Vec::new(),
                 })
             }
@@ -2035,6 +2391,7 @@ mod tests {
                 Block::Field { form: 0, field: 4 },
                 Block::Field { form: 0, field: 5 },
             ],
+            reader_blocks: None,
             forms: vec![Form {
                 method: FormMethod::Post,
                 action: Url::parse("https://example.com/submit").unwrap(),
@@ -2163,6 +2520,7 @@ mod tests {
                     url: req.url.clone(),
                     title: "Po wysłaniu".to_string(),
                     blocks: vec![Block::Paragraph(vec![Span::Text("Zalogowano".into())])],
+                    reader_blocks: None,
                     forms: Vec::new(),
                 })
             }
@@ -2179,6 +2537,7 @@ mod tests {
             url: Url::parse("https://example.com/login").unwrap(),
             title: "Login".to_string(),
             blocks: vec![Block::Field { form: 0, field: 0 }],
+            reader_blocks: None,
             forms: vec![Form {
                 method: FormMethod::Post,
                 action: Url::parse("https://example.com/login").unwrap(),
@@ -2239,5 +2598,205 @@ mod tests {
         app.handle_key(key(KeyCode::Char('?')));
         assert_eq!(app.current_page().unwrap().url.as_str(), HELP_PAGE_URL);
         assert_eq!(app.current_page().unwrap().title, "Pomoc");
+        let help_text = format!("{:?}", app.current_page().unwrap().blocks);
+        assert!(help_text.contains("f / Ctrl+F"));
+        assert!(help_text.contains("tryb samej treści"));
+        assert!(help_text.contains("przechwytywanie myszy"));
+    }
+
+    #[test]
+    fn in_page_search_cycles_matches_with_n_and_shift_n_and_clears_on_esc() {
+        let page = Page {
+            url: Url::parse("https://example.com/text").unwrap(),
+            title: "Tekst".to_string(),
+            blocks: vec![
+                Block::Paragraph(vec![Span::Text("Zażółć pierwszy".to_string())]),
+                Block::Preformatted("1\n2\n3\n4\n5".to_string()),
+                Block::Paragraph(vec![Span::Text("ZAŻÓŁĆ drugi".to_string())]),
+            ],
+            reader_blocks: None,
+            forms: Vec::new(),
+        };
+
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.tab_mut().push_history_page(page);
+        app.viewport_height = 3;
+        app.ensure_layout(40);
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.mode, Mode::Searching);
+        for c in "zażółć".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.search_matches().len(), 2);
+        assert_eq!(app.active_search_match(), Some(0));
+        assert_eq!(app.scroll(), 0);
+
+        // Next match scrolls down to second occurrence.
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.active_search_match(), Some(1));
+        assert!(app.scroll() > 0);
+
+        // Wraps back to first match.
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.active_search_match(), Some(0));
+
+        // Previous match wraps to last match.
+        app.handle_key(key(KeyCode::Char('N')));
+        assert_eq!(app.active_search_match(), Some(1));
+
+        // Esc clears search highlights and state.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.search_matches().is_empty());
+        assert_eq!(app.active_search_match(), None);
+        assert!(app.status_message.contains("Zakończono wyszukiwanie"));
+    }
+
+    #[test]
+    fn reader_mode_toggles_content_and_keeps_forms_working_and_falls_back() {
+        use crate::engine::static_html::parse_html;
+
+        let html = r#"
+        <html><body>
+          <nav><a href="/menu">Menu</a></nav>
+          <main>
+            <p>Główny artykuł</p>
+            <form method="POST" action="/save">
+              <input type="text" name="note" value="start">
+              <button type="submit">Zapisz</button>
+            </form>
+          </main>
+        </body></html>
+        "#;
+        let page = parse_html(html, &Url::parse("https://example.com/art").unwrap());
+
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.tab_mut().push_history_page(page);
+        app.ensure_layout(60);
+        // Full mode has 3 targets: Menu link, text input, submit button.
+        assert_eq!(app.current_layout().unwrap().targets.len(), 3);
+
+        // Toggle reader mode: Menu link disappears, form input + submit remain.
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.reader_mode());
+        assert!(app.status_message.contains("włączony"));
+        app.ensure_layout(60);
+        assert_eq!(app.current_layout().unwrap().targets.len(), 2);
+
+        // Edit text field in reader mode (target #1).
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::EditingField);
+        app.handle_key(key(KeyCode::Char('!')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.current_page().unwrap().forms[0].fields[0].value,
+            "start!"
+        );
+
+        // Toggle reader mode off: edited value is preserved in full mode too.
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(!app.reader_mode());
+        assert_eq!(
+            app.current_page().unwrap().forms[0].fields[0].value,
+            "start!"
+        );
+
+        // Fallback on page without reader_blocks shows message and full content.
+        app.tab_mut()
+            .push_history_page(sample_page("https://example.com/no-reader", "Brak"));
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.reader_mode());
+        assert!(app.status_message.contains("pokazano pełną stronę"));
+        assert!(!app.ensure_layout(60).unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn mouse_scrolls_clicks_links_fields_tabs_and_toggles_capture() {
+        use crate::engine::static_html::parse_html;
+
+        let html = r#"
+        <html><body>
+          <p><a href="https://example.com/target">Kliknij</a></p>
+          <form method="GET" action="/go">
+            <input type="checkbox" name="ok">
+          </form>
+          <pre>1
+2
+3
+4
+5
+6
+7
+8</pre>
+        </body></html>
+        "#;
+        let page = parse_html(html, &Url::parse("https://example.com/").unwrap());
+
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.tab_mut().push_history_page(page);
+        app.viewport_height = 4;
+        app.ensure_layout(60);
+        let total = app.current_layout().unwrap().lines.len();
+        app.set_layout_metrics(total, 0);
+        app.hit_map = UiHitMap {
+            tab_bar_y: Some(0),
+            tab_ranges: vec![(0, 10, 0), (11, 21, 1)],
+            content_x: 1,
+            content_y: 4,
+            content_width: 60,
+            content_height: 4,
+        };
+
+        let make_mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // Wheel scrolls down and up.
+        app.handle_mouse(make_mouse(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(app.scroll(), MOUSE_SCROLL_LINES);
+        app.handle_mouse(make_mouse(MouseEventKind::ScrollUp, 5, 5));
+        assert_eq!(app.scroll(), 0);
+
+        // Click checkbox field (line 2 -> content_y + 2 = 6).
+        let field_line = app.current_layout().unwrap().targets[1].line as u16;
+        app.handle_mouse(make_mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            2,
+            4 + field_line,
+        ));
+        assert_eq!(
+            app.current_page().unwrap().forms[0].fields[0].kind,
+            FieldKind::Checkbox { checked: true }
+        );
+        app.ensure_layout(60);
+
+        // Click link (line 0 -> content_y = 4) starts loading target URL.
+        app.handle_mouse(make_mouse(MouseEventKind::Down(MouseButton::Left), 2, 4));
+        assert!(app.loading());
+        assert_eq!(app.address_bar(), "https://example.com/target");
+
+        // Create second tab, then click tab 1 in tab bar to switch back.
+        app.new_tab();
+        assert_eq!(app.active_tab, 1);
+        app.hit_map.tab_bar_y = Some(0);
+        app.hit_map.tab_ranges = vec![(0, 10, 0), (11, 21, 1)];
+        app.handle_mouse(make_mouse(MouseEventKind::Down(MouseButton::Left), 3, 0));
+        assert_eq!(app.active_tab, 0);
+
+        // Toggle mouse capture off with 'm': mouse events are ignored.
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(!app.mouse_capture);
+        app.handle_mouse(make_mouse(MouseEventKind::ScrollDown, 5, 5));
+        assert_eq!(app.scroll(), 0);
+
+        // Toggle mouse capture back on with 'm'.
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.mouse_capture);
     }
 }

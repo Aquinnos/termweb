@@ -100,7 +100,21 @@ pub struct Page {
     pub url: Url,
     pub title: String,
     pub blocks: Vec<Block>,
+    /// Extracted content-only blocks for reader mode, or `None` if no isolated content was found.
+    pub reader_blocks: Option<Vec<Block>>,
     pub forms: Vec<Form>,
+}
+
+impl Page {
+    /// Returns reader-mode blocks when enabled and available, otherwise full page blocks.
+    pub fn active_blocks(&self, reader_mode: bool) -> &[Block] {
+        if reader_mode
+            && let Some(ref reader_blocks) = self.reader_blocks
+        {
+            return reader_blocks;
+        }
+        &self.blocks
+    }
 }
 
 #[derive(Debug)]

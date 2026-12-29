@@ -36,9 +36,33 @@ pub struct Segment {
     pub style: SegmentStyle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineBreakKind {
+    /// Separate block or explicit newline.
+    Hard,
+    /// Soft-wrapped at whitespace between words.
+    SoftSpace { prefix_bytes: usize },
+    /// Soft-wrapped inside a single word or hard-wrapped block.
+    SoftWord { prefix_bytes: usize },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaidOutLine {
     pub segments: Vec<Segment>,
+    pub break_from_prev: LineBreakKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchSpan {
+    pub line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub first_line: usize,
+    pub spans: Vec<MatchSpan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,11 +72,124 @@ pub struct PageLayout {
     pub targets: Vec<Target>,
 }
 
+impl PageLayout {
+    /// Returns the target index rendered at `(line_idx, col)` display column, if any.
+    pub fn target_at(&self, line_idx: usize, col: usize) -> Option<usize> {
+        let line = self.lines.get(line_idx)?;
+        let mut cur_col = 0usize;
+        for seg in &line.segments {
+            let w = seg.text.width();
+            if col < cur_col + w {
+                return seg.target_index;
+            }
+            cur_col += w;
+        }
+        None
+    }
+}
+
+/// Finds all case-insensitive (Unicode-aware) occurrences of `query` in `layout`,
+/// including phrases broken across soft-wrapped lines.
+pub fn find_matches(layout: &PageLayout, query: &str) -> Vec<SearchMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut folded = String::new();
+    // Maps each byte of `folded` back to `(line_idx, orig_start_byte, orig_end_byte)` in `layout.lines`.
+    let mut origin: Vec<Option<(usize, usize, usize)>> = Vec::new();
+
+    for (line_idx, line) in layout.lines.iter().enumerate() {
+        let skip_bytes = if line_idx == 0 {
+            0
+        } else {
+            match line.break_from_prev {
+                LineBreakKind::Hard => {
+                    folded.push('\n');
+                    origin.push(None);
+                    0
+                }
+                LineBreakKind::SoftSpace { prefix_bytes } => {
+                    folded.push(' ');
+                    origin.push(None);
+                    prefix_bytes
+                }
+                LineBreakKind::SoftWord { prefix_bytes } => prefix_bytes,
+            }
+        };
+
+        let mut line_byte = 0usize;
+        for seg in &line.segments {
+            for (rel_byte, ch) in seg.text.char_indices() {
+                let orig_start = line_byte + rel_byte;
+                let orig_end = orig_start + ch.len_utf8();
+                if orig_start < skip_bytes {
+                    continue;
+                }
+                for lc in ch.to_lowercase() {
+                    let before = folded.len();
+                    folded.push(lc);
+                    for _ in before..folded.len() {
+                        origin.push(Some((line_idx, orig_start, orig_end)));
+                    }
+                }
+            }
+            line_byte += seg.text.len();
+        }
+    }
+
+    let mut matches = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = folded[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let mut spans: Vec<MatchSpan> = Vec::new();
+
+        for entry in &origin[start..end] {
+            let Some((line, orig_start, orig_end)) = *entry else {
+                continue;
+            };
+            if let Some(last) = spans.last_mut()
+                && last.line == line
+                && orig_start <= last.end_byte
+            {
+                last.end_byte = last.end_byte.max(orig_end);
+            } else {
+                spans.push(MatchSpan {
+                    line,
+                    start_byte: orig_start,
+                    end_byte: orig_end,
+                });
+            }
+        }
+
+        if let Some(first) = spans.first() {
+            matches.push(SearchMatch {
+                first_line: first.line,
+                spans,
+            });
+        }
+        search_from = end;
+    }
+
+    matches
+}
+
+#[cfg(test)]
 pub fn layout_page(page: &Page, width: usize) -> PageLayout {
+    layout_page_with_reader(page, width, false)
+}
+
+pub fn layout_page_with_reader(page: &Page, width: usize, reader_mode: bool) -> PageLayout {
     let max_width = width.max(1);
     let mut builder = LayoutBuilder::new(max_width);
 
-    for block in &page.blocks {
+    for block in page.active_blocks(reader_mode) {
         match block {
             Block::Heading { level, spans } => {
                 let prefix = format!("{} ", "#".repeat((*level).clamp(1, 6) as usize));
@@ -139,6 +276,7 @@ pub fn layout_page(page: &Page, width: usize) -> PageLayout {
                         target_index: None,
                         style: SegmentStyle::Rule,
                     }],
+                    break_from_prev: LineBreakKind::Hard,
                 });
                 builder.push_blank_line();
             }
@@ -273,6 +411,7 @@ impl LayoutBuilder {
         {
             self.lines.push(LaidOutLine {
                 segments: Vec::new(),
+                break_from_prev: LineBreakKind::Hard,
             });
         }
     }
@@ -311,6 +450,7 @@ impl LayoutBuilder {
 
         let mut cur_segments: Vec<Segment> = Vec::new();
         let mut cur_width: usize = 0;
+        let mut cur_break = LineBreakKind::Hard;
 
         if !first_prefix.is_empty() {
             let prefix_w = first_prefix.width();
@@ -320,10 +460,10 @@ impl LayoutBuilder {
             }
         }
 
-        let cont_w = if cont_prefix.width() < self.max_width {
-            cont_prefix.width()
+        let (cont_w, cont_bytes) = if cont_prefix.width() < self.max_width {
+            (cont_prefix.width(), cont_prefix.len())
         } else {
-            0
+            (0, 0)
         };
 
         let mut pending_space: Option<Option<usize>> = None;
@@ -354,10 +494,20 @@ impl LayoutBuilder {
 
             // Move to next line if current line already has content.
             if cur_width > 0 {
-                pending_space = None;
+                let had_space = pending_space.take().is_some();
                 self.lines.push(LaidOutLine {
                     segments: std::mem::take(&mut cur_segments),
+                    break_from_prev: cur_break,
                 });
+                cur_break = if had_space {
+                    LineBreakKind::SoftSpace {
+                        prefix_bytes: cont_bytes,
+                    }
+                } else {
+                    LineBreakKind::SoftWord {
+                        prefix_bytes: cont_bytes,
+                    }
+                };
                 cur_width = 0;
                 if cont_w > 0 {
                     push_segment(&mut cur_segments, cont_prefix, None, style);
@@ -379,7 +529,11 @@ impl LayoutBuilder {
                     if cur_width + ch_w > self.max_width && cur_width > 0 {
                         self.lines.push(LaidOutLine {
                             segments: std::mem::take(&mut cur_segments),
+                            break_from_prev: cur_break,
                         });
+                        cur_break = LineBreakKind::SoftWord {
+                            prefix_bytes: cont_bytes,
+                        };
                         cur_width = 0;
                         if cont_w > 0 {
                             push_segment(&mut cur_segments, cont_prefix, None, style);
@@ -403,6 +557,7 @@ impl LayoutBuilder {
         if !cur_segments.is_empty() {
             self.lines.push(LaidOutLine {
                 segments: cur_segments,
+                break_from_prev: cur_break,
             });
         }
     }
@@ -416,12 +571,14 @@ impl LayoutBuilder {
         if text.is_empty() {
             self.lines.push(LaidOutLine {
                 segments: Vec::new(),
+                break_from_prev: LineBreakKind::Hard,
             });
             return;
         }
 
         let mut current = String::new();
         let mut cur_width = 0;
+        let mut cur_break = LineBreakKind::Hard;
 
         for ch in text.chars() {
             let ch_w = ch.width().unwrap_or(0);
@@ -434,7 +591,9 @@ impl LayoutBuilder {
                         target_index,
                         style,
                     }],
+                    break_from_prev: cur_break,
                 });
+                cur_break = LineBreakKind::SoftWord { prefix_bytes: 0 };
                 cur_width = 0;
             }
             current.push(ch);
@@ -449,6 +608,7 @@ impl LayoutBuilder {
                 target_index,
                 style,
             }],
+            break_from_prev: cur_break,
         });
     }
 }
@@ -522,6 +682,7 @@ mod tests {
             blocks: vec![Block::Paragraph(vec![Span::Text(
                 "ala ma kota superdlugieslowo".to_string(),
             )])],
+            reader_blocks: None,
             forms: Vec::new(),
         };
 
@@ -536,6 +697,7 @@ mod tests {
             url: Url::parse("https://example.com/").unwrap(),
             title: "Pre".to_string(),
             blocks: vec![Block::Preformatted("  12345678\nabc".to_string())],
+            reader_blocks: None,
             forms: Vec::new(),
         };
 
@@ -566,6 +728,7 @@ mod tests {
                     url: img_url.clone(),
                 },
             ],
+            reader_blocks: None,
             forms: Vec::new(),
         };
 
@@ -603,6 +766,7 @@ mod tests {
                 Block::Field { form: 0, field: 1 },
                 Block::Field { form: 0, field: 2 },
             ],
+            reader_blocks: None,
             forms: vec![Form {
                 method: FormMethod::Post,
                 action: Url::parse("https://example.com/login").unwrap(),
@@ -661,6 +825,7 @@ mod tests {
             url: Url::parse("https://example.com/").unwrap(),
             title: "Wide".to_string(),
             blocks: vec![Block::Paragraph(vec![Span::Text("日本語テスト".to_string())])],
+            reader_blocks: None,
             forms: Vec::new(),
         };
 
@@ -668,5 +833,80 @@ mod tests {
         let layout = layout_page(&page, 6);
         let texts: Vec<String> = layout.lines.iter().map(line_text).collect();
         assert_eq!(texts, vec!["日本語", "テスト"]);
+    }
+
+    #[test]
+    fn find_matches_is_case_insensitive_with_polish_and_wrapped_phrases() {
+        let page = Page {
+            url: Url::parse("https://example.com/").unwrap(),
+            title: "Szukanie".to_string(),
+            blocks: vec![
+                Block::Paragraph(vec![Span::Text("Zażółć gęślą jaźń".to_string())]),
+                Block::Paragraph(vec![Span::Text("Drugi akapit".to_string())]),
+                Block::ListItem {
+                    depth: 0,
+                    marker: "•".to_string(),
+                    spans: vec![Span::Text("Pierwsze słowo drugie".to_string())],
+                },
+            ],
+            reader_blocks: None,
+            forms: Vec::new(),
+        };
+
+        // Width 10 wraps "Zażółć" / "gęślą jaźń" and "• Pierwsze" / "  słowo" / "  drugie".
+        let layout = layout_page(&page, 10);
+
+        // Case-insensitive Polish phrase wrapped across two lines.
+        let hits = find_matches(&layout, "ZAŻÓŁĆ GĘŚLĄ");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].first_line, 0);
+        assert_eq!(hits[0].spans.len(), 2);
+        assert_eq!(hits[0].spans[0].line, 0);
+        assert_eq!(hits[0].spans[1].line, 1);
+
+        // Wrapped phrase inside a list item ignores continuation indent.
+        let list_hits = find_matches(&layout, "pierwsze słowo");
+        assert_eq!(list_hits.len(), 1);
+        assert_eq!(list_hits[0].spans.len(), 2);
+        let line0 = line_text(&layout.lines[list_hits[0].spans[0].line]);
+        let line1 = line_text(&layout.lines[list_hits[0].spans[1].line]);
+        assert_eq!(
+            &line0[list_hits[0].spans[0].start_byte..list_hits[0].spans[0].end_byte],
+            "Pierwsze"
+        );
+        assert_eq!(
+            &line1[list_hits[0].spans[1].start_byte..list_hits[0].spans[1].end_byte],
+            "słowo"
+        );
+
+        // Must NOT match across hard paragraph boundary.
+        assert!(find_matches(&layout, "jaźń drugi").is_empty());
+    }
+
+    #[test]
+    fn target_at_maps_display_columns_to_targets() {
+        let page = Page {
+            url: Url::parse("https://example.com/").unwrap(),
+            title: "Click".to_string(),
+            blocks: vec![Block::Paragraph(vec![
+                Span::Text("Zobacz ".to_string()),
+                Span::Link {
+                    text: "link".to_string(),
+                    url: Url::parse("https://example.com/a").unwrap(),
+                },
+                Span::Text(" tu".to_string()),
+            ])],
+            reader_blocks: None,
+            forms: Vec::new(),
+        };
+
+        let layout = layout_page(&page, 40);
+        // "Zobacz " = cols 0..7 (no target), "link [1]" = cols 7..15 (target 0), " tu" = cols 15..18.
+        assert_eq!(layout.target_at(0, 0), None);
+        assert_eq!(layout.target_at(0, 6), None);
+        assert_eq!(layout.target_at(0, 7), Some(0));
+        assert_eq!(layout.target_at(0, 14), Some(0));
+        assert_eq!(layout.target_at(0, 15), None);
+        assert_eq!(layout.target_at(99, 0), None);
     }
 }

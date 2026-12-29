@@ -72,6 +72,7 @@ pub fn parse_plain_text(body: &str, page_url: &Url) -> Page {
         url: page_url.clone(),
         title,
         blocks,
+        reader_blocks: None,
         forms: Vec::new(),
     }
 }
@@ -83,7 +84,8 @@ pub fn parse_html(html: &str, page_url: &Url) -> Page {
     let labels_by_for = collect_labels_by_for(&document);
 
     let start_el = find_body(&document).unwrap_or_else(|| document.root_element());
-    let mut walker = DomWalker::new(base_url, page_url.clone(), labels_by_for);
+    let reader_strategy = detect_reader_strategy(start_el);
+    let mut walker = DomWalker::new(base_url, page_url.clone(), labels_by_for, reader_strategy);
     walker.walk(start_el);
 
     let mut blocks = walker.blocks;
@@ -93,10 +95,13 @@ pub fn parse_html(html: &str, page_url: &Url) -> Page {
         )]));
     }
 
+    let reader_blocks = has_meaningful_blocks(&walker.reader_blocks).then_some(walker.reader_blocks);
+
     Page {
         url: page_url.clone(),
         title,
         blocks,
+        reader_blocks,
         forms: walker.forms,
     }
 }
@@ -152,6 +157,13 @@ fn find_body(document: &Html) -> Option<ElementRef<'_>> {
     document.select(&selector).next()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReaderStrategy {
+    MainLandmark,
+    ArticleLandmark,
+    StripChrome,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ListKind {
     Unordered,
@@ -178,6 +190,7 @@ enum ExitAction {
     Select,
     OptionItem,
     ButtonSubmit,
+    RestoreReaderState(usize, usize),
 }
 
 struct ActiveLink {
@@ -217,7 +230,11 @@ struct DomWalker {
     base_url: Url,
     page_url: Url,
     labels_by_for: HashMap<String, String>,
+    reader_strategy: ReaderStrategy,
+    reader_include_depth: usize,
+    reader_exclude_depth: usize,
     blocks: Vec<Block>,
+    reader_blocks: Vec<Block>,
     forms: Vec<Form>,
     active_form: Option<usize>,
     disabled_fieldset_depth: usize,
@@ -234,12 +251,22 @@ struct DomWalker {
 }
 
 impl DomWalker {
-    fn new(base_url: Url, page_url: Url, labels_by_for: HashMap<String, String>) -> Self {
+    fn new(
+        base_url: Url,
+        page_url: Url,
+        labels_by_for: HashMap<String, String>,
+        reader_strategy: ReaderStrategy,
+    ) -> Self {
+        let reader_include_depth = usize::from(reader_strategy == ReaderStrategy::StripChrome);
         Self {
             base_url,
             page_url,
             labels_by_for,
+            reader_strategy,
+            reader_include_depth,
+            reader_exclude_depth: 0,
             blocks: Vec::new(),
+            reader_blocks: Vec::new(),
             forms: Vec::new(),
             active_form: None,
             disabled_fieldset_depth: 0,
@@ -256,8 +283,28 @@ impl DomWalker {
         }
     }
 
+    fn in_reader_content(&self) -> bool {
+        self.reader_include_depth > 0 && self.reader_exclude_depth == 0
+    }
+
+    fn push_block(&mut self, block: Block) {
+        if self.in_reader_content() {
+            self.reader_blocks.push(block.clone());
+        }
+        self.blocks.push(block);
+    }
+
+    fn can_flush_inline_at_reader_boundary(&self) -> bool {
+        self.table_row_stack.is_empty()
+            && self.pre_depth == 0
+            && self.textarea_capture.is_none()
+            && self.select_capture.is_none()
+            && self.button_capture.is_none()
+    }
+
     /// Strictly iterative DFS over the DOM tree so arbitrarily deep nesting cannot overflow the stack.
     fn walk(&mut self, root: ElementRef<'_>) {
+        let root_id = root.id();
         let mut stack = vec![WalkStep::Enter(*root)];
 
         while let Some(step) = stack.pop() {
@@ -268,6 +315,32 @@ impl DomWalker {
                         let tag = el.name().to_ascii_lowercase();
                         if should_skip_element(&tag, el) {
                             continue;
+                        }
+
+                        let is_root = node_ref.id() == root_id;
+                        let enters_include =
+                            !is_root && is_reader_include(&tag, el, self.reader_strategy);
+                        let enters_exclude = !is_root
+                            && !enters_include
+                            && is_reader_exclude(&tag, el, self.reader_strategy);
+
+                        if enters_include || enters_exclude {
+                            if self.can_flush_inline_at_reader_boundary() {
+                                self.flush_inline_as_default();
+                            }
+                            let prev_inc = self.reader_include_depth;
+                            let prev_exc = self.reader_exclude_depth;
+                            if enters_include {
+                                self.reader_include_depth += 1;
+                            }
+                            if enters_exclude {
+                                self.reader_exclude_depth += 1;
+                            }
+                            // Push reader restore before element's ExitAction so element's own
+                            // ExitAction flushes while still inside this element's reader scope.
+                            stack.push(WalkStep::Exit(ExitAction::RestoreReaderState(
+                                prev_inc, prev_exc,
+                            )));
                         }
 
                         if let Some(action) = self.enter_element(&tag, el) {
@@ -315,7 +388,7 @@ impl DomWalker {
         self.forms[form_idx].fields.push(field);
         if visible {
             self.flush_inline_as_default();
-            self.blocks.push(Block::Field {
+            self.push_block(Block::Field {
                 form: form_idx,
                 field: field_idx,
             });
@@ -684,7 +757,7 @@ impl DomWalker {
             }
             "hr" => {
                 self.flush_inline_as_default();
-                self.blocks.push(Block::Rule);
+                self.push_block(Block::Rule);
                 None
             }
             "img" => {
@@ -702,7 +775,7 @@ impl DomWalker {
                     {
                         active.image_alts.push(alt.clone());
                     }
-                    self.blocks.push(Block::Image { alt, url });
+                    self.push_block(Block::Image { alt, url });
                 } else if let Some(alt) = el.attr("alt") {
                     let clean = sanitize_inline(alt);
                     if !clean.trim().is_empty() {
@@ -795,7 +868,7 @@ impl DomWalker {
             ExitAction::Heading(level) => {
                 let spans = self.take_trimmed_spans();
                 if !spans.is_empty() {
-                    self.blocks.push(Block::Heading { level, spans });
+                    self.push_block(Block::Heading { level, spans });
                 }
             }
             ExitAction::List => {
@@ -811,7 +884,7 @@ impl DomWalker {
                 if self.pre_depth == 0 {
                     let text = sanitize_text(&std::mem::take(&mut self.pre_buf));
                     if !text.trim().is_empty() {
-                        self.blocks.push(Block::Preformatted(text));
+                        self.push_block(Block::Preformatted(text));
                     }
                 }
             }
@@ -837,8 +910,15 @@ impl DomWalker {
                 self.table_row_stack.pop();
                 let spans = self.take_trimmed_spans();
                 if !spans.is_empty() {
-                    self.blocks.push(Block::Paragraph(spans));
+                    self.push_block(Block::Paragraph(spans));
                 }
+            }
+            ExitAction::RestoreReaderState(prev_inc, prev_exc) => {
+                if self.can_flush_inline_at_reader_boundary() {
+                    self.flush_inline_as_default();
+                }
+                self.reader_include_depth = prev_inc;
+                self.reader_exclude_depth = prev_exc;
             }
         }
     }
@@ -1008,15 +1088,149 @@ impl DomWalker {
             return;
         }
         if let Some((depth, marker)) = self.pending_list_item.take() {
-            self.blocks.push(Block::ListItem {
+            self.push_block(Block::ListItem {
                 depth,
                 marker,
                 spans,
             });
         } else {
-            self.blocks.push(Block::Paragraph(spans));
+            self.push_block(Block::Paragraph(spans));
         }
     }
+}
+
+fn detect_reader_strategy(root: ElementRef<'_>) -> ReaderStrategy {
+    let root_id = root.id();
+    let mut stack = vec![*root];
+    let mut has_article = false;
+
+    while let Some(node_ref) = stack.pop() {
+        if let Node::Element(el) = node_ref.value() {
+            let tag = el.name().to_ascii_lowercase();
+            if should_skip_element(&tag, el) {
+                continue;
+            }
+            if node_ref.id() != root_id {
+                if tag == "main" || has_aria_role(el, "main") {
+                    return ReaderStrategy::MainLandmark;
+                }
+                if tag == "article" {
+                    has_article = true;
+                }
+            }
+            for child in node_ref.children() {
+                stack.push(child);
+            }
+        }
+    }
+
+    if has_article {
+        ReaderStrategy::ArticleLandmark
+    } else {
+        ReaderStrategy::StripChrome
+    }
+}
+
+fn is_reader_include(tag: &str, el: &scraper::node::Element, strategy: ReaderStrategy) -> bool {
+    match strategy {
+        ReaderStrategy::MainLandmark => tag == "main" || has_aria_role(el, "main"),
+        ReaderStrategy::ArticleLandmark => tag == "article",
+        ReaderStrategy::StripChrome => false,
+    }
+}
+
+fn is_reader_exclude(tag: &str, el: &scraper::node::Element, strategy: ReaderStrategy) -> bool {
+    match strategy {
+        ReaderStrategy::MainLandmark | ReaderStrategy::ArticleLandmark => {
+            if matches!(tag, "nav" | "aside" | "menu") {
+                return true;
+            }
+            if has_any_aria_role(el, &["navigation", "complementary", "menu", "menubar"]) {
+                return true;
+            }
+            is_menu_container_tag(tag) && has_typical_menu_hint(el)
+        }
+        ReaderStrategy::StripChrome => {
+            if matches!(tag, "nav" | "aside" | "header" | "footer" | "menu") {
+                return true;
+            }
+            if has_any_aria_role(
+                el,
+                &[
+                    "navigation",
+                    "banner",
+                    "contentinfo",
+                    "complementary",
+                    "menu",
+                    "menubar",
+                ],
+            ) {
+                return true;
+            }
+            is_menu_container_tag(tag) && has_typical_menu_hint(el)
+        }
+    }
+}
+
+fn is_menu_container_tag(tag: &str) -> bool {
+    matches!(tag, "div" | "section" | "ul" | "ol")
+}
+
+fn has_aria_role(el: &scraper::node::Element, expected: &str) -> bool {
+    el.attr("role").is_some_and(|raw| {
+        raw.split_whitespace()
+            .any(|token| token.eq_ignore_ascii_case(expected))
+    })
+}
+
+fn has_any_aria_role(el: &scraper::node::Element, roles: &[&str]) -> bool {
+    el.attr("role").is_some_and(|raw| {
+        raw.split_whitespace()
+            .any(|token| roles.iter().any(|r| token.eq_ignore_ascii_case(r)))
+    })
+}
+
+fn has_typical_menu_hint(el: &scraper::node::Element) -> bool {
+    const MENU_TOKENS: &[&str] = &[
+        "nav",
+        "navbar",
+        "navigation",
+        "menu",
+        "menubar",
+        "main-menu",
+        "top-menu",
+        "nav-menu",
+        "site-nav",
+        "sidebar",
+        "side-bar",
+        "breadcrumb",
+        "breadcrumbs",
+        "toc",
+        "table-of-contents",
+        "site-header",
+        "site-footer",
+        "cookie-banner",
+        "cookie-notice",
+    ];
+
+    if let Some(id) = el.attr("id") {
+        let trimmed = id.trim();
+        if MENU_TOKENS.iter().any(|t| trimmed.eq_ignore_ascii_case(t)) {
+            return true;
+        }
+    }
+    if let Some(class) = el.attr("class")
+        && class
+            .split_whitespace()
+            .any(|token| MENU_TOKENS.iter().any(|t| token.eq_ignore_ascii_case(t)))
+    {
+        return true;
+    }
+    false
+}
+
+fn has_meaningful_blocks(blocks: &[Block]) -> bool {
+    blocks.iter().any(|b| !matches!(b, Block::Rule))
 }
 
 fn should_skip_element(tag: &str, el: &scraper::node::Element) -> bool {
@@ -1377,5 +1591,153 @@ mod tests {
             page.blocks,
             vec![Block::Paragraph(vec![Span::Text("ok".to_string())])]
         );
+    }
+
+    #[test]
+    fn reader_mode_extracts_main_and_article_and_role_main() {
+        // Wikipedia-like structure: outer header/nav/footer, <main> with inner <header> (title) and inner <nav>.
+        let wiki_html = r##"
+        <html><body>
+          <header class="vector-header"><a href="/home">Wiki</a></header>
+          <nav class="vector-main-menu-landmark"><a href="/menu">Menu</a></nav>
+          <main id="content" class="mw-body">
+            <header class="mw-body-header"><h1>Rust (język programowania)</h1></header>
+            <nav aria-label="Spis treści"><a href="#toc">Spis</a></nav>
+            <p>Rust to wieloparadygmatowy język programowania.</p>
+            <aside>Ramka boczna</aside>
+          </main>
+          <footer id="footer">Licencja CC</footer>
+        </body></html>
+        "##;
+        let wiki = parse_html(wiki_html, &base_url());
+        let reader = wiki.reader_blocks.as_ref().expect("reader blocks for main");
+        let reader_text = format!("{reader:?}");
+        assert!(reader_text.contains("Rust (język programowania)"));
+        assert!(reader_text.contains("wieloparadygmatowy"));
+        assert!(!reader_text.contains("Menu"));
+        assert!(!reader_text.contains("Spis"));
+        assert!(!reader_text.contains("Ramka boczna"));
+        assert!(!reader_text.contains("Licencja CC"));
+
+        // role="main" without <main> tag.
+        let role_html = r#"
+        <html><body>
+          <header>Nagłówek</header>
+          <div role="main"><p>Główna treść</p></div>
+          <footer>Stopka</footer>
+        </body></html>
+        "#;
+        let role_page = parse_html(role_html, &base_url());
+        let role_reader = role_page
+            .reader_blocks
+            .as_ref()
+            .expect("reader blocks for role=main");
+        assert_eq!(
+            role_reader,
+            &vec![Block::Paragraph(vec![Span::Text("Główna treść".into())])]
+        );
+
+        // <article> without <main>.
+        let article_html = r#"
+        <html><body>
+          <nav>Nawigacja</nav>
+          <article><h2>Artykuł</h2><p>Akapit</p></article>
+          <aside>Powiązane</aside>
+        </body></html>
+        "#;
+        let article_page = parse_html(article_html, &base_url());
+        let article_reader = article_page
+            .reader_blocks
+            .as_ref()
+            .expect("reader blocks for article");
+        let art_text = format!("{article_reader:?}");
+        assert!(art_text.contains("Artykuł"));
+        assert!(art_text.contains("Akapit"));
+        assert!(!art_text.contains("Nawigacja"));
+        assert!(!art_text.contains("Powiązane"));
+    }
+
+    #[test]
+    fn reader_mode_strips_chrome_without_main_and_falls_back_when_empty() {
+        let no_main_html = r#"
+        <html><body>
+          <header>Logo</header>
+          <nav>Linki</nav>
+          <div class="sidebar">Panel boczny</div>
+          <ul class="menu"><li>Opcja 1</li></ul>
+          <div class="content">
+            <h1>Wiadomość</h1>
+            <p>Właściwy tekst bez znacznika main.</p>
+          </div>
+          <footer>Stopka</footer>
+        </body></html>
+        "#;
+        let page = parse_html(no_main_html, &base_url());
+        let reader = page
+            .reader_blocks
+            .as_ref()
+            .expect("non-empty reader blocks");
+        let text = format!("{reader:?}");
+        assert!(text.contains("Wiadomość"));
+        assert!(text.contains("Właściwy tekst"));
+        assert!(!text.contains("Logo"));
+        assert!(!text.contains("Linki"));
+        assert!(!text.contains("Panel boczny"));
+        assert!(!text.contains("Opcja 1"));
+        assert!(!text.contains("Stopka"));
+
+        // Page where everything is inside header/footer -> reader_blocks must be None (fallback).
+        let only_chrome_html = r#"
+        <html><body>
+          <header><h1>Tylko nagłówek</h1></header>
+          <footer>Stopka</footer>
+        </body></html>
+        "#;
+        let fallback = parse_html(only_chrome_html, &base_url());
+        assert!(fallback.reader_blocks.is_none());
+        assert_eq!(fallback.active_blocks(true), fallback.blocks.as_slice());
+
+        // Empty <main> with content outside -> reader_blocks must be None (fallback).
+        let empty_main_html = r#"
+        <html><body>
+          <main></main>
+          <p>Treść poza pustym main</p>
+        </body></html>
+        "#;
+        let empty_main = parse_html(empty_main_html, &base_url());
+        assert!(empty_main.reader_blocks.is_none());
+        assert_eq!(empty_main.active_blocks(true), empty_main.blocks.as_slice());
+    }
+
+    #[test]
+    fn reader_mode_preserves_form_indices_in_both_modes() {
+        let html = r#"
+        <html><body>
+          <header>
+            <form action="/search"><input type="text" name="q" value="top"></form>
+          </header>
+          <main>
+            <form method="POST" action="/login">
+              <input type="hidden" name="csrf" value="abc">
+              <input type="text" name="user" value="jan">
+              <button type="submit">Wyślij</button>
+            </form>
+          </main>
+        </body></html>
+        "#;
+        let page = parse_html(html, &base_url());
+        assert_eq!(page.forms.len(), 2);
+        let reader = page.reader_blocks.as_ref().expect("reader blocks");
+        let reader_fields: Vec<(usize, usize)> = reader
+            .iter()
+            .filter_map(|b| match b {
+                Block::Field { form, field } => Some((*form, *field)),
+                _ => None,
+            })
+            .collect();
+        // Form index 1 is the <main> form; field 0 is hidden, fields 1 and 2 are visible.
+        assert_eq!(reader_fields, vec![(1, 1), (1, 2)]);
+        assert_eq!(page.forms[1].fields[0].value, "abc");
+        assert_eq!(page.forms[1].fields[1].value, "jan");
     }
 }

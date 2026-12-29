@@ -236,6 +236,7 @@ pub fn build_bookmarks_page(bookmarks: &[Bookmark]) -> Page {
         url,
         title: "Zakładki".to_owned(),
         blocks,
+        reader_blocks: None,
         forms: Vec::new(),
     }
 }

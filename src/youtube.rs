@@ -182,6 +182,7 @@ pub fn build_results_page(query: &str, videos: &[Video]) -> Page {
         url,
         title,
         blocks,
+        reader_blocks: None,
         forms: Vec::new(),
     }
 }
