@@ -18,7 +18,12 @@ use crate::engine::static_html::parse_html_with_js_snapshot;
 use crate::engine::{Engine, EngineError, FormRequest, JsAction, JsInteractionOutcome, Page};
 use crate::net::{MAX_BODY_BYTES, NetError, REQUEST_TIMEOUT};
 
-const FIREFOX_BINARIES: &[&str] = &["firefox", "firefox-esr"];
+const FIREFOX_BINARIES: &[&str] = &[
+    "firefox",
+    "firefox-esr",
+    // macOS app bundle installed from a .dmg, which puts nothing in PATH.
+    "/Applications/Firefox.app/Contents/MacOS/firefox",
+];
 const BIDI_LISTENING_MARKER: &str = "WebDriver BiDi listening on ";
 const IO_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const EVENT_POLL_SLICE: Duration = Duration::from_millis(40);
