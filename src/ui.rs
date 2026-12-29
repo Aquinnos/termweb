@@ -476,6 +476,7 @@ fn segment_style(
             TargetKind::Link => style.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED),
             TargetKind::Image => style.fg(Color::Magenta),
             TargetKind::Field { .. } => style.fg(Color::LightGreen),
+            TargetKind::Clickable => style.fg(Color::LightCyan).add_modifier(Modifier::BOLD),
         };
     }
 

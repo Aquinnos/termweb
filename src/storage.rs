@@ -369,6 +369,7 @@ pub fn build_history_page(entries: &[HistoryRecord]) -> Page {
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
+        snapshot_id: None,
     }
 }
 
@@ -412,6 +413,7 @@ pub fn build_bookmarks_page(bookmarks: &[Bookmark]) -> Page {
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
+        snapshot_id: None,
     }
 }
 

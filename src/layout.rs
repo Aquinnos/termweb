@@ -9,15 +9,16 @@ pub enum TargetKind {
     Link,
     Image,
     Field { form: usize, field: usize },
+    Clickable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub number: usize,
     pub kind: TargetKind,
-    #[allow(dead_code)] // Useful for upcoming link list / media integration.
     pub label: String,
     pub url: Url,
+    pub dom_id: Option<String>,
     pub line: usize,
 }
 
@@ -219,7 +220,7 @@ where
     F: FnMut(&Url) -> Option<(u16, u16)>,
 {
     let max_width = width.max(1);
-    let mut builder = LayoutBuilder::new(max_width);
+    let mut builder = LayoutBuilder::new(max_width, page.url.clone());
 
     for block in page.active_blocks(reader_mode) {
         match block {
@@ -259,6 +260,7 @@ where
                         clean_alt.clone()
                     },
                     url.clone(),
+                    None,
                 );
                 let start_line = builder.lines.len();
                 if let Some((cols, rows)) = image_size_fn(url)
@@ -323,6 +325,7 @@ where
                         },
                         sanitize_inline(&field.label),
                         form.action.clone(),
+                        field.dom_id.clone(),
                     );
                     let number = target_index + 1;
                     let text = format!("{rendered} [{number}]");
@@ -378,7 +381,9 @@ fn format_field_display(field: &Field) -> String {
             }
         }
         FieldKind::Password => {
-            let count = field.value.chars().count();
+            let count = field
+                .password_len
+                .unwrap_or_else(|| field.value.chars().count());
             if count == 0 {
                 format!("{prefix}[____]")
             } else {
@@ -418,6 +423,14 @@ fn format_field_display(field: &Field) -> String {
             };
             format!("[[ {text} ]]")
         }
+        FieldKind::Button => {
+            let text = if label.is_empty() {
+                "Przycisk".to_string()
+            } else {
+                label
+            };
+            format!("[[ {text} ]]")
+        }
         FieldKind::File => format!("{prefix}[plik (nieobsługiwane)]"),
     }
 }
@@ -430,28 +443,37 @@ struct Token {
 
 struct LayoutBuilder {
     max_width: usize,
+    page_url: Url,
     lines: Vec<LaidOutLine>,
     targets: Vec<Target>,
     images: Vec<PlacedImage>,
 }
 
 impl LayoutBuilder {
-    fn new(max_width: usize) -> Self {
+    fn new(max_width: usize, page_url: Url) -> Self {
         Self {
             max_width,
+            page_url,
             lines: Vec::new(),
             targets: Vec::new(),
             images: Vec::new(),
         }
     }
 
-    fn register_target(&mut self, kind: TargetKind, label: String, url: Url) -> usize {
+    fn register_target(
+        &mut self,
+        kind: TargetKind,
+        label: String,
+        url: Url,
+        dom_id: Option<String>,
+    ) -> usize {
         let idx = self.targets.len();
         self.targets.push(Target {
             number: idx + 1,
             kind,
             label,
             url,
+            dom_id,
             line: usize::MAX,
         });
         idx
@@ -495,7 +517,23 @@ impl LayoutBuilder {
                 Span::Link { text, url } => {
                     let clean = sanitize_inline(text);
                     let target_index =
-                        self.register_target(TargetKind::Link, clean.clone(), url.clone());
+                        self.register_target(TargetKind::Link, clean.clone(), url.clone(), None);
+                    let number = target_index + 1;
+                    let decorated = if clean.is_empty() {
+                        format!("[{number}]")
+                    } else {
+                        format!("{clean} [{number}]")
+                    };
+                    tokenize(&decorated, Some(target_index), &mut tokens);
+                }
+                Span::Clickable { text, dom_id } => {
+                    let clean = sanitize_inline(text);
+                    let target_index = self.register_target(
+                        TargetKind::Clickable,
+                        clean.clone(),
+                        self.page_url.clone(),
+                        Some(dom_id.clone()),
+                    );
                     let number = target_index + 1;
                     let decorated = if clean.is_empty() {
                         format!("[{number}]")
@@ -747,6 +785,7 @@ mod tests {
             )])],
             reader_blocks: None,
             forms: Vec::new(),
+            snapshot_id: None,
         };
 
         let layout = layout_page(&page, 10);
@@ -762,6 +801,7 @@ mod tests {
             blocks: vec![Block::Preformatted("  12345678\nabc".to_string())],
             reader_blocks: None,
             forms: Vec::new(),
+            snapshot_id: None,
         };
 
         let layout = layout_page(&page, 6);
@@ -793,6 +833,7 @@ mod tests {
             ],
             reader_blocks: None,
             forms: Vec::new(),
+            snapshot_id: None,
         };
 
         let layout = layout_page(&page, 40);
@@ -834,6 +875,7 @@ mod tests {
                 method: FormMethod::Post,
                 action: Url::parse("https://example.com/login").unwrap(),
                 enctype: FormEnctype::UrlEncoded,
+                is_implicit: false,
                 fields: vec![
                     Field {
                         name: "u".into(),
@@ -841,6 +883,8 @@ mod tests {
                         value: "alice".into(),
                         kind: FieldKind::Text,
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                     Field {
                         name: "p".into(),
@@ -848,6 +892,8 @@ mod tests {
                         value: "tajne".into(),
                         kind: FieldKind::Password,
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                     Field {
                         name: "s".into(),
@@ -855,9 +901,12 @@ mod tests {
                         value: String::new(),
                         kind: FieldKind::Submit,
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                 ],
             }],
+            snapshot_id: None,
         };
 
         let layout = layout_page(&page, 50);
@@ -890,6 +939,7 @@ mod tests {
             blocks: vec![Block::Paragraph(vec![Span::Text("日本語テスト".to_string())])],
             reader_blocks: None,
             forms: Vec::new(),
+            snapshot_id: None,
         };
 
         // Each CJK char has display width 2; width 6 fits 3 chars per line.
@@ -914,6 +964,7 @@ mod tests {
             ],
             reader_blocks: None,
             forms: Vec::new(),
+            snapshot_id: None,
         };
 
         // Width 10 wraps "Zażółć" / "gęślą jaźń" and "• Pierwsze" / "  słowo" / "  drugie".
@@ -961,6 +1012,7 @@ mod tests {
             ])],
             reader_blocks: None,
             forms: Vec::new(),
+            snapshot_id: None,
         };
 
         let layout = layout_page(&page, 40);
@@ -988,6 +1040,7 @@ mod tests {
             ],
             reader_blocks: None,
             forms: Vec::new(),
+            snapshot_id: None,
         };
 
         let layout = layout_page_with_images(&page, 40, false, |url| {

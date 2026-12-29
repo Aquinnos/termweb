@@ -78,10 +78,19 @@ pub fn parse_plain_text(body: &str, page_url: &Url) -> Page {
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
+        snapshot_id: None,
     }
 }
 
 pub fn parse_html(html: &str, page_url: &Url) -> Page {
+    parse_html_inner(html, page_url, None)
+}
+
+pub fn parse_html_with_js_snapshot(html: &str, page_url: &Url, snapshot_id: u64) -> Page {
+    parse_html_inner(html, page_url, Some(snapshot_id))
+}
+
+fn parse_html_inner(html: &str, page_url: &Url, js_snapshot: Option<u64>) -> Page {
     let document = Html::parse_document(html);
     let title = extract_title(&document).unwrap_or_else(|| sanitize_inline(page_url.as_str()));
     let base_url = extract_base_url(&document, page_url);
@@ -89,7 +98,13 @@ pub fn parse_html(html: &str, page_url: &Url) -> Page {
 
     let start_el = find_body(&document).unwrap_or_else(|| document.root_element());
     let reader_strategy = detect_reader_strategy(start_el);
-    let mut walker = DomWalker::new(base_url, page_url.clone(), labels_by_for, reader_strategy);
+    let mut walker = DomWalker::new(
+        base_url,
+        page_url.clone(),
+        labels_by_for,
+        reader_strategy,
+        js_snapshot,
+    );
     walker.walk(start_el);
 
     let mut blocks = walker.blocks;
@@ -107,6 +122,7 @@ pub fn parse_html(html: &str, page_url: &Url) -> Page {
         blocks,
         reader_blocks,
         forms: walker.forms,
+        snapshot_id: js_snapshot,
     }
 }
 
@@ -187,6 +203,7 @@ enum ExitAction {
     ListItem,
     Pre,
     Link,
+    Clickable,
     TableRow,
     Form,
     DisabledFieldset,
@@ -201,6 +218,12 @@ struct ActiveLink {
     url: Option<Url>,
     has_text: bool,
     image_alts: Vec<String>,
+}
+
+struct ActiveClickable {
+    dom_id: String,
+    has_text: bool,
+    fallback_label: String,
 }
 
 #[derive(Default)]
@@ -241,12 +264,15 @@ struct DomWalker {
     reader_blocks: Vec<Block>,
     forms: Vec<Form>,
     active_form: Option<usize>,
+    implicit_form: Option<usize>,
+    js_snapshot: Option<u64>,
     disabled_fieldset_depth: usize,
     textarea_capture: Option<(usize, usize, String)>,
     select_capture: Option<SelectCapture>,
     button_capture: Option<ButtonCapture>,
     inline_buf: Vec<Span>,
     link_stack: Vec<ActiveLink>,
+    clickable_stack: Vec<ActiveClickable>,
     list_stack: Vec<ListKind>,
     pending_list_item: Option<(u8, String)>,
     pre_depth: usize,
@@ -260,6 +286,7 @@ impl DomWalker {
         page_url: Url,
         labels_by_for: HashMap<String, String>,
         reader_strategy: ReaderStrategy,
+        js_snapshot: Option<u64>,
     ) -> Self {
         let reader_include_depth = usize::from(reader_strategy == ReaderStrategy::StripChrome);
         Self {
@@ -273,12 +300,15 @@ impl DomWalker {
             reader_blocks: Vec::new(),
             forms: Vec::new(),
             active_form: None,
+            implicit_form: None,
+            js_snapshot,
             disabled_fieldset_depth: 0,
             textarea_capture: None,
             select_capture: None,
             button_capture: None,
             inline_buf: Vec::new(),
             link_stack: Vec::new(),
+            clickable_stack: Vec::new(),
             list_stack: Vec::new(),
             pending_list_item: None,
             pre_depth: 0,
@@ -354,6 +384,26 @@ impl DomWalker {
                             stack.push(WalkStep::Exit(action));
                         }
 
+                        if self.js_snapshot.is_some()
+                            && self.select_capture.is_none()
+                            && self.textarea_capture.is_none()
+                            && self.button_capture.is_none()
+                            && el.attr("data-termweb-clickable") == Some("1")
+                            && let Some(dom_id) = el.attr("data-termweb-id").filter(|s| !s.is_empty())
+                        {
+                            let fallback_label = el
+                                .attr("aria-label")
+                                .or_else(|| el.attr("title"))
+                                .map(|s| collapse_whitespace(&sanitize_inline(s)).trim().to_string())
+                                .unwrap_or_default();
+                            self.clickable_stack.push(ActiveClickable {
+                                dom_id: dom_id.to_string(),
+                                has_text: false,
+                                fallback_label,
+                            });
+                            stack.push(WalkStep::Exit(ExitAction::Clickable));
+                        }
+
                         // Push children in reverse so leftmost child is processed first.
                         let children: Vec<_> = node_ref.children().collect();
                         for child in children.into_iter().rev() {
@@ -388,6 +438,33 @@ impl DomWalker {
 
     fn is_disabled(&self, el: &scraper::node::Element) -> bool {
         self.disabled_fieldset_depth > 0 || el.attr("disabled").is_some()
+    }
+
+    fn dom_id_attr(&self, el: &scraper::node::Element) -> Option<String> {
+        self.js_snapshot?;
+        el.attr("data-termweb-id")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn ensure_control_form(&mut self) -> Option<usize> {
+        if let Some(idx) = self.active_form {
+            return Some(idx);
+        }
+        self.js_snapshot?;
+        if let Some(idx) = self.implicit_form {
+            return Some(idx);
+        }
+        let idx = self.forms.len();
+        self.forms.push(Form {
+            method: FormMethod::Get,
+            action: self.page_url.clone(),
+            enctype: FormEnctype::UrlEncoded,
+            fields: Vec::new(),
+            is_implicit: true,
+        });
+        self.implicit_form = Some(idx);
+        Some(idx)
     }
 
     fn push_form_field(&mut self, form_idx: usize, field: Field, visible: bool) -> usize {
@@ -432,7 +509,8 @@ impl DomWalker {
                 }
                 if self.active_form.is_none() {
                     let action = match el.attr("action").map(str::trim) {
-                        Some(raw) if !raw.is_empty() => resolve_http_url(&self.base_url, raw),
+                        Some(raw) if !raw.is_empty() => resolve_http_url(&self.base_url, raw)
+                            .or_else(|| self.js_snapshot.map(|_| self.page_url.clone())),
                         _ => Some(self.page_url.clone()),
                     };
                     if let Some(action) = action {
@@ -455,6 +533,7 @@ impl DomWalker {
                             action,
                             enctype,
                             fields: Vec::new(),
+                            is_implicit: false,
                         });
                         self.active_form = Some(form_idx);
                         return Some(ExitAction::Form);
@@ -475,7 +554,7 @@ impl DomWalker {
                 }
             }
             "input" => {
-                let form_idx = self.active_form?;
+                let form_idx = self.ensure_control_form()?;
                 let input_type = el
                     .attr("type")
                     .map(|t| t.trim().to_ascii_lowercase())
@@ -485,9 +564,39 @@ impl DomWalker {
                     .map(|s| sanitize_inline(s).trim().to_string())
                     .unwrap_or_default();
                 let disabled = self.is_disabled(el);
+                let dom_id = self.dom_id_attr(el);
 
                 match input_type.as_str() {
-                    "button" | "reset" => None,
+                    "button" | "reset" => {
+                        self.js_snapshot?;
+                        let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
+                        let label = if !value.trim().is_empty() {
+                            value.trim().to_string()
+                        } else {
+                            let resolved = self.resolve_field_label(el, &name);
+                            if !resolved.is_empty() {
+                                resolved
+                            } else if input_type == "reset" {
+                                "Reset".to_string()
+                            } else {
+                                "Przycisk".to_string()
+                            }
+                        };
+                        self.push_form_field(
+                            form_idx,
+                            Field {
+                                name,
+                                label,
+                                value,
+                                kind: FieldKind::Button,
+                                disabled,
+                                dom_id,
+                                password_len: None,
+                            },
+                            true,
+                        );
+                        None
+                    }
                     "hidden" => {
                         let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
                         self.push_form_field(
@@ -498,6 +607,8 @@ impl DomWalker {
                                 value,
                                 kind: FieldKind::Hidden,
                                 disabled,
+                                dom_id,
+                                password_len: None,
                             },
                             false,
                         );
@@ -505,7 +616,15 @@ impl DomWalker {
                     }
                     "password" => {
                         let label = self.resolve_field_label(el, &name);
-                        let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
+                        let (value, password_len) = if self.js_snapshot.is_some() {
+                            let len = el
+                                .attr("data-termweb-pw-len")
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            (String::new(), Some(len))
+                        } else {
+                            (el.attr("value").map(sanitize_inline).unwrap_or_default(), None)
+                        };
                         self.push_form_field(
                             form_idx,
                             Field {
@@ -514,6 +633,8 @@ impl DomWalker {
                                 value,
                                 kind: FieldKind::Password,
                                 disabled,
+                                dom_id,
+                                password_len,
                             },
                             true,
                         );
@@ -534,6 +655,8 @@ impl DomWalker {
                                 value,
                                 kind: FieldKind::Checkbox { checked },
                                 disabled,
+                                dom_id,
+                                password_len: None,
                             },
                             true,
                         );
@@ -554,6 +677,8 @@ impl DomWalker {
                                 value,
                                 kind: FieldKind::Radio { checked },
                                 disabled,
+                                dom_id,
+                                password_len: None,
                             },
                             true,
                         );
@@ -573,14 +698,21 @@ impl DomWalker {
                         } else {
                             "Wyślij".to_string()
                         };
+                        let kind = if self.active_form.is_some() {
+                            FieldKind::Submit
+                        } else {
+                            FieldKind::Button
+                        };
                         self.push_form_field(
                             form_idx,
                             Field {
                                 name,
                                 label,
                                 value,
-                                kind: FieldKind::Submit,
+                                kind,
                                 disabled,
+                                dom_id,
+                                password_len: None,
                             },
                             true,
                         );
@@ -596,6 +728,8 @@ impl DomWalker {
                                 value: String::new(),
                                 kind: FieldKind::File,
                                 disabled,
+                                dom_id,
+                                password_len: None,
                             },
                             true,
                         );
@@ -612,6 +746,8 @@ impl DomWalker {
                                 value,
                                 kind: FieldKind::Text,
                                 disabled,
+                                dom_id,
+                                password_len: None,
                             },
                             true,
                         );
@@ -620,13 +756,14 @@ impl DomWalker {
                 }
             }
             "textarea" => {
-                let form_idx = self.active_form?;
+                let form_idx = self.ensure_control_form()?;
                 let name = el
                     .attr("name")
                     .map(|s| sanitize_inline(s).trim().to_string())
                     .unwrap_or_default();
                 let label = self.resolve_field_label(el, &name);
                 let disabled = self.is_disabled(el);
+                let dom_id = self.dom_id_attr(el);
                 let field_idx = self.push_form_field(
                     form_idx,
                     Field {
@@ -635,6 +772,8 @@ impl DomWalker {
                         value: String::new(),
                         kind: FieldKind::TextArea,
                         disabled,
+                        dom_id,
+                        password_len: None,
                     },
                     true,
                 );
@@ -642,13 +781,14 @@ impl DomWalker {
                 Some(ExitAction::TextArea)
             }
             "select" => {
-                let form_idx = self.active_form?;
+                let form_idx = self.ensure_control_form()?;
                 let name = el
                     .attr("name")
                     .map(|s| sanitize_inline(s).trim().to_string())
                     .unwrap_or_default();
                 let label = self.resolve_field_label(el, &name);
                 let disabled = self.is_disabled(el);
+                let dom_id = self.dom_id_attr(el);
                 let field_idx = self.push_form_field(
                     form_idx,
                     Field {
@@ -659,6 +799,8 @@ impl DomWalker {
                             options: Vec::new(),
                         },
                         disabled,
+                        dom_id,
+                        password_len: None,
                     },
                     true,
                 );
@@ -672,12 +814,13 @@ impl DomWalker {
                 Some(ExitAction::Select)
             }
             "button" => {
-                let form_idx = self.active_form?;
+                let form_idx = self.ensure_control_form()?;
                 let btn_type = el
                     .attr("type")
                     .map(|t| t.trim().to_ascii_lowercase())
                     .unwrap_or_else(|| "submit".to_string());
-                if btn_type != "submit" {
+                let is_submit = btn_type == "submit" && self.active_form.is_some();
+                if !is_submit && self.js_snapshot.is_none() {
                     return None;
                 }
                 let name = el
@@ -686,14 +829,33 @@ impl DomWalker {
                     .unwrap_or_default();
                 let value = el.attr("value").map(sanitize_inline).unwrap_or_default();
                 let disabled = self.is_disabled(el);
+                let dom_id = self.dom_id_attr(el);
+                let fallback_label = el
+                    .attr("aria-label")
+                    .or_else(|| el.attr("title"))
+                    .map(|s| collapse_whitespace(&sanitize_inline(s)).trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if is_submit {
+                            "Wyślij".to_string()
+                        } else {
+                            "Przycisk".to_string()
+                        }
+                    });
                 let field_idx = self.push_form_field(
                     form_idx,
                     Field {
                         name,
-                        label: "Wyślij".to_string(),
+                        label: fallback_label,
                         value,
-                        kind: FieldKind::Submit,
+                        kind: if is_submit {
+                            FieldKind::Submit
+                        } else {
+                            FieldKind::Button
+                        },
                         disabled,
+                        dom_id,
+                        password_len: None,
                     },
                     true,
                 );
@@ -792,9 +954,14 @@ impl DomWalker {
                 None
             }
             "a" => {
-                let url = el
-                    .attr("href")
-                    .and_then(|href| resolve_http_url(&self.base_url, href));
+                let url = if self.js_snapshot.is_some()
+                    && el.attr("data-termweb-clickable") == Some("1")
+                {
+                    None
+                } else {
+                    el.attr("href")
+                        .and_then(|href| resolve_http_url(&self.base_url, href))
+                };
                 self.link_stack.push(ActiveLink {
                     url,
                     has_text: false,
@@ -913,6 +1080,21 @@ impl DomWalker {
                     }
                 }
             }
+            ExitAction::Clickable => {
+                if let Some(clickable) = self.clickable_stack.pop()
+                    && !clickable.has_text
+                    && !clickable.fallback_label.is_empty()
+                {
+                    self.flush_pending_table_sep();
+                    self.inline_buf.push(Span::Clickable {
+                        text: clickable.fallback_label,
+                        dom_id: clickable.dom_id,
+                    });
+                    if let Some(row) = self.table_row_stack.last_mut() {
+                        row.has_cell_content = true;
+                    }
+                }
+            }
             ExitAction::TableRow => {
                 self.table_row_stack.pop();
                 let spans = self.take_trimmed_spans();
@@ -1014,6 +1196,8 @@ impl DomWalker {
             }
             if let Some(active) = self.link_stack.iter_mut().rev().find(|l| l.url.is_some()) {
                 active.has_text = true;
+            } else if let Some(active) = self.clickable_stack.last_mut() {
+                active.has_text = true;
             }
         }
 
@@ -1040,6 +1224,22 @@ impl DomWalker {
                 });
             }
             None => {
+                if let Some(dom_id) = self.clickable_stack.last().map(|c| c.dom_id.clone()) {
+                    if let Some(Span::Clickable {
+                        text: existing,
+                        dom_id: existing_id,
+                    }) = self.inline_buf.last_mut()
+                        && existing_id == &dom_id
+                    {
+                        existing.push_str(text);
+                        return;
+                    }
+                    self.inline_buf.push(Span::Clickable {
+                        text: text.to_string(),
+                        dom_id,
+                    });
+                    return;
+                }
                 if let Some(Span::Text(existing)) = self.inline_buf.last_mut() {
                     existing.push_str(text);
                     return;
@@ -1060,7 +1260,9 @@ impl DomWalker {
 
     fn ends_with_space(&self) -> bool {
         match self.inline_buf.last() {
-            Some(Span::Text(t)) | Some(Span::Link { text: t, .. }) => t.ends_with(' '),
+            Some(Span::Text(t))
+            | Some(Span::Link { text: t, .. })
+            | Some(Span::Clickable { text: t, .. }) => t.ends_with(' '),
             None => false,
         }
     }
@@ -1068,7 +1270,9 @@ impl DomWalker {
     fn trim_trailing_space(&mut self) {
         while let Some(last) = self.inline_buf.last_mut() {
             let text = match last {
-                Span::Text(t) | Span::Link { text: t, .. } => t,
+                Span::Text(t)
+                | Span::Link { text: t, .. }
+                | Span::Clickable { text: t, .. } => t,
             };
             let trimmed_len = text.trim_end().len();
             text.truncate(trimmed_len);
@@ -1836,5 +2040,55 @@ mod tests {
         assert!(!text.contains("English"));
         assert!(!text.contains("Español"));
         assert!(!text.contains("Italiano"));
+    }
+
+    #[test]
+    fn js_snapshot_parses_standalone_controls_clickables_and_masked_passwords() {
+        let html = r#"
+        <html><body>
+          <input type="text" name="q" value="abc" data-termweb-id="1">
+          <input type="password" name="pw" value="NEVER_READ" data-termweb-id="2" data-termweb-pw-len="7">
+          <button type="button" data-termweb-id="3">Dodaj</button>
+          <div role="button" data-termweb-id="4" data-termweb-clickable="1">Kliknij mnie</div>
+          <a data-termweb-id="5" data-termweb-clickable="1">Link bez href</a>
+        </body></html>
+        "#;
+
+        // Static mode ignores data-termweb-* attributes completely.
+        let static_page = parse_html(html, &base_url());
+        assert_eq!(static_page.snapshot_id, None);
+        assert!(static_page.forms.is_empty());
+
+        // JS snapshot mode exposes standalone controls, buttons, clickables, and masks password.
+        let js_page = parse_html_with_js_snapshot(html, &base_url(), 42);
+        assert_eq!(js_page.snapshot_id, Some(42));
+        assert_eq!(js_page.forms.len(), 1);
+        assert!(js_page.forms[0].is_implicit);
+        assert_eq!(js_page.forms[0].fields.len(), 3);
+        assert_eq!(js_page.forms[0].fields[0].dom_id.as_deref(), Some("1"));
+        assert_eq!(js_page.forms[0].fields[0].value, "abc");
+        assert_eq!(js_page.forms[0].fields[1].dom_id.as_deref(), Some("2"));
+        assert_eq!(js_page.forms[0].fields[1].value, "");
+        assert_eq!(js_page.forms[0].fields[1].password_len, Some(7));
+        assert_eq!(js_page.forms[0].fields[2].kind, FieldKind::Button);
+        assert_eq!(js_page.forms[0].fields[2].label, "Dodaj");
+        assert_eq!(js_page.forms[0].fields[2].dom_id.as_deref(), Some("3"));
+
+        let clickables: Vec<(&str, &str)> = js_page
+            .blocks
+            .iter()
+            .flat_map(|b| match b {
+                Block::Paragraph(spans) => spans.as_slice(),
+                _ => &[],
+            })
+            .filter_map(|s| match s {
+                Span::Clickable { text, dom_id } => Some((text.as_str(), dom_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            clickables,
+            vec![("Kliknij mnie", "4"), ("Link bez href", "5")]
+        );
     }
 }

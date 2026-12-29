@@ -11,7 +11,8 @@ use ratatui_image::sliced::SlicedProtocol;
 use url::Url;
 
 use crate::engine::{
-    Block, Engine, EngineError, FieldKind, Form, FormMethod, Page, Span, build_form_request,
+    Block, Engine, EngineError, FieldKind, Form, FormMethod, JsAction, JsInteractionOutcome, Page,
+    Span, build_form_request,
 };
 use crate::images::{ImageManager, VIEWPORT_MARGIN_LINES};
 use crate::layout::{
@@ -120,6 +121,15 @@ pub struct TabSummary {
 
 enum LoadOutcome {
     Page(Page),
+    JsUpdated {
+        page: Page,
+        was_submit: bool,
+        had_password: bool,
+    },
+    JsStale {
+        page: Page,
+        reason: String,
+    },
     Download(DownloadOffer),
     Error(String),
 }
@@ -289,6 +299,25 @@ impl Tab {
         self.invalidate_layout();
         self.clear_search_state();
         self.scroll = 0;
+        self.selected_target = None;
+        self.address_bar = display_url;
+        display_title
+    }
+
+    fn replace_current_page_preserving_scroll(&mut self, page: Page) -> String {
+        let Some(idx) = self.history_index else {
+            return self.push_history_page(page);
+        };
+        let display_url = sanitize_inline(page.url.as_str());
+        let display_title = sanitize_inline(&page.title);
+
+        if let Some(entry) = self.history.get_mut(idx) {
+            entry.page = page;
+            entry.scroll = self.scroll;
+            entry.selected_target = None;
+        }
+        self.invalidate_layout();
+        self.clear_search_state();
         self.selected_target = None;
         self.address_bar = display_url;
         display_title
@@ -751,7 +780,7 @@ impl App {
         };
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let outcome = match engine.load(&url) {
+            let outcome = match engine.load_in_tab(tab_id, &url) {
                 Ok(page) => LoadOutcome::Page(page),
                 Err(EngineError::Net(NetError::DownloadRequired(offer))) => {
                     LoadOutcome::Download(*offer)
@@ -857,10 +886,15 @@ impl App {
             self.status_message = "Nie można zamknąć ostatniej karty.".to_string();
             return;
         }
-        self.tabs.remove(self.active_tab);
+        let closed = self.tabs.remove(self.active_tab);
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
+        let js_engine = Arc::clone(&self.js_engine);
+        let closed_id = closed.id;
+        thread::spawn(move || {
+            js_engine.close_tab(closed_id);
+        });
         self.link_number_buf.clear();
         if self.images_enabled() && !self.images_is_kitty() {
             self.needs_graphics_clear = true;
@@ -1192,8 +1226,8 @@ impl App {
             return;
         };
 
-        if matches!(target.kind, TargetKind::Field { .. }) {
-            self.status_message = "Nie można pobrać pola formularza.".to_string();
+        if matches!(target.kind, TargetKind::Field { .. } | TargetKind::Clickable) {
+            self.status_message = "Nie można pobrać tego elementu.".to_string();
             return;
         }
 
@@ -1403,13 +1437,71 @@ impl App {
         }
     }
 
-    /// Single entry point for opening any selectable target (link, image, or form field).
+    /// Single entry point for opening any selectable target (link, image, clickable, or form field).
     pub fn open_target(&mut self, target: &Target) {
         match target.kind {
             TargetKind::Image => self.request_play(target.url.clone(), MediaKind::Image),
             TargetKind::Link => self.open_url(target.url.clone()),
             TargetKind::Field { form, field } => self.activate_field(form, field),
+            TargetKind::Clickable => {
+                if let Some(dom_id) = target.dom_id.clone() {
+                    self.start_js_interaction(
+                        JsAction::Click { dom_id },
+                        "Klikanie elementu...".to_string(),
+                        false,
+                        false,
+                    );
+                }
+            }
         }
+    }
+
+    fn start_js_interaction(
+        &mut self,
+        action: JsAction,
+        status: String,
+        was_submit: bool,
+        had_password: bool,
+    ) {
+        let Some(snapshot_id) = self.tab().current_page().and_then(|p| p.snapshot_id) else {
+            self.status_message = "Brak aktywnej strony JS — przeładuj stronę.".to_string();
+            return;
+        };
+
+        self.next_request_id += 1;
+        let request_id = self.next_request_id;
+        let tab_id = {
+            let tab = self.tab_mut();
+            tab.active_request_id = Some(request_id);
+            tab.loading = true;
+            tab.id
+        };
+
+        self.link_number_buf.clear();
+        self.status_message = status;
+
+        let engine = Arc::clone(&self.js_engine);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let outcome = match engine.interact(tab_id, snapshot_id, &action) {
+                Ok(JsInteractionOutcome::Updated(page)) => LoadOutcome::JsUpdated {
+                    page,
+                    was_submit,
+                    had_password,
+                },
+                Ok(JsInteractionOutcome::Stale { page, reason }) => {
+                    LoadOutcome::JsStale { page, reason }
+                }
+                Err(err) => LoadOutcome::Error(err.to_string()),
+            };
+            let _ = tx.send(LoadResult {
+                tab_id,
+                request_id,
+                replace_current: false,
+                from_post: was_submit,
+                outcome,
+            });
+        });
     }
 
     fn activate_field(&mut self, form_idx: usize, field_idx: usize) {
@@ -1419,11 +1511,30 @@ impl App {
             RadioSelected,
             SelectCycled(String),
             Submit,
+            JsClick {
+                dom_id: String,
+                status: String,
+                was_submit: bool,
+                had_password: bool,
+            },
+            JsSelect {
+                dom_id: String,
+                index: usize,
+                label: String,
+            },
+            JsError(String),
+            ButtonNeedsJs,
             FileUnsupported,
             Disabled,
             EmptySelect,
             Missing,
         }
+
+        let is_js_live = self.tab().js_mode
+            && self
+                .tab()
+                .current_page()
+                .is_some_and(|p| p.snapshot_id.is_some());
 
         let action = {
             let Some(page) = self.tab_mut().current_page_mut() else {
@@ -1438,6 +1549,82 @@ impl App {
 
             if field.disabled {
                 Action::Disabled
+            } else if is_js_live && let Some(dom_id) = field.dom_id.clone() {
+                match &field.kind {
+                    FieldKind::Text | FieldKind::Password | FieldKind::TextArea => {
+                        let is_password = matches!(field.kind, FieldKind::Password);
+                        let initial = if is_password {
+                            String::new()
+                        } else {
+                            field.value.clone()
+                        };
+                        let cursor = initial.chars().count();
+                        Action::Edit(FieldEdit {
+                            form: form_idx,
+                            field: field_idx,
+                            label: sanitize_inline(&field.label),
+                            value: initial,
+                            cursor,
+                            is_password,
+                        })
+                    }
+                    FieldKind::Checkbox { .. } => Action::JsClick {
+                        dom_id,
+                        status: "Przełączanie pola...".to_string(),
+                        was_submit: false,
+                        had_password: false,
+                    },
+                    FieldKind::Radio { .. } => Action::JsClick {
+                        dom_id,
+                        status: "Wybieranie opcji...".to_string(),
+                        was_submit: false,
+                        had_password: false,
+                    },
+                    FieldKind::Select { options } => {
+                        if options.is_empty() {
+                            Action::EmptySelect
+                        } else {
+                            let cur = options
+                                .iter()
+                                .position(|o| o.value == field.value)
+                                .unwrap_or(options.len().saturating_sub(1));
+                            let next = (cur + 1) % options.len();
+                            let next_label = sanitize_inline(&options[next].label);
+                            Action::JsSelect {
+                                dom_id,
+                                index: next,
+                                label: next_label,
+                            }
+                        }
+                    }
+                    FieldKind::Submit => {
+                        let has_password = form
+                            .fields
+                            .iter()
+                            .any(|f| !f.disabled && matches!(f.kind, FieldKind::Password));
+                        if has_password && form.action.scheme() != "https" {
+                            Action::JsError(
+                                "Formularz: Ze względów bezpieczeństwa formularz z hasłem nie może być wysłany przez HTTP"
+                                    .to_string(),
+                            )
+                        } else {
+                            Action::JsClick {
+                                dom_id,
+                                status: "Wysyłanie formularza...".to_string(),
+                                was_submit: true,
+                                had_password: has_password,
+                            }
+                        }
+                    }
+                    FieldKind::Button => Action::JsClick {
+                        dom_id,
+                        status: "Klikanie przycisku...".to_string(),
+                        was_submit: false,
+                        had_password: false,
+                    },
+                    FieldKind::File => Action::FileUnsupported,
+                    FieldKind::Hidden => Action::Missing,
+                }
             } else {
                 match &field.kind {
                     FieldKind::Text | FieldKind::Password | FieldKind::TextArea => {
@@ -1488,6 +1675,7 @@ impl App {
                         }
                     }
                     FieldKind::Submit => Action::Submit,
+                    FieldKind::Button => Action::ButtonNeedsJs,
                     FieldKind::File => Action::FileUnsupported,
                     FieldKind::Hidden => Action::Missing,
                 }
@@ -1523,6 +1711,28 @@ impl App {
                 self.status_message = format!("Wybrano: {label}");
             }
             Action::Submit => self.submit_form(form_idx, Some(field_idx)),
+            Action::JsClick {
+                dom_id,
+                status,
+                was_submit,
+                had_password,
+            } => self.start_js_interaction(JsAction::Click { dom_id }, status, was_submit, had_password),
+            Action::JsSelect {
+                dom_id,
+                index,
+                label,
+            } => self.start_js_interaction(
+                JsAction::SelectOption { dom_id, index },
+                format!("Wybieranie: {label}..."),
+                false,
+                false,
+            ),
+            Action::JsError(msg) => {
+                self.status_message = format!("Błąd: {}", sanitize_inline(&msg));
+            }
+            Action::ButtonNeedsJs => {
+                self.status_message = "Przycisk wymaga trybu JS (wciśnij 'J').".to_string();
+            }
             Action::FileUnsupported => {
                 self.status_message =
                     "Wysyłanie plików w formularzach nie jest obsługiwane.".to_string();
@@ -1685,6 +1895,53 @@ impl App {
                     } else {
                         self.status_message =
                             format!("Karta {}: załadowano {display_title}", tab_idx + 1);
+                    }
+                }
+                LoadOutcome::JsUpdated {
+                    page,
+                    was_submit,
+                    had_password,
+                } => {
+                    let prev_url = self.tabs[tab_idx].current_page().map(|p| p.url.clone());
+                    let navigated = prev_url.as_ref().is_some_and(|u| u != &page.url);
+                    let history_err = if navigated && !was_submit && !had_password {
+                        self.record_persistent_history(&page.url, &page.title)
+                    } else {
+                        None
+                    };
+                    let display_title = if navigated {
+                        self.tabs[tab_idx].push_history_page_with_post(page, was_submit)
+                    } else {
+                        self.tabs[tab_idx].replace_current_page_preserving_scroll(page)
+                    };
+                    if is_active {
+                        self.link_number_buf.clear();
+                        if let Some(err) = history_err {
+                            self.status_message = err;
+                        } else if navigated {
+                            self.status_message = format!("Załadowano: {display_title}");
+                        } else {
+                            self.status_message = format!("Zaktualizowano: {display_title}");
+                        }
+                    } else if let Some(err) = history_err {
+                        self.status_message = err;
+                    } else {
+                        self.status_message =
+                            format!("Karta {}: zaktualizowano {display_title}", tab_idx + 1);
+                    }
+                }
+                LoadOutcome::JsStale { page, reason } => {
+                    self.tabs[tab_idx].replace_current_page_preserving_scroll(page);
+                    let clean_reason = sanitize_inline(&reason);
+                    if is_active {
+                        self.link_number_buf.clear();
+                        self.status_message =
+                            format!("Strona zmieniła się ({clean_reason}) — odświeżono widok.");
+                    } else {
+                        self.status_message = format!(
+                            "Karta {}: strona zmieniła się ({clean_reason}) — odświeżono widok.",
+                            tab_idx + 1
+                        );
                     }
                 }
                 LoadOutcome::Download(offer) => {
@@ -2307,6 +2564,14 @@ impl App {
                     format!("Pole [{}]: {label}", target.number)
                 }
             }
+            TargetKind::Clickable => {
+                let label = sanitize_inline(&target.label);
+                if label.is_empty() {
+                    format!("Element klikalny [{}]", target.number)
+                } else {
+                    format!("Element [{}]: {label}", target.number)
+                }
+            }
         };
     }
 
@@ -2452,6 +2717,59 @@ impl App {
                 let Some(edit) = self.field_edit.take() else {
                     return;
                 };
+
+                let js_dispatch = {
+                    let tab = self.tab();
+                    if tab.js_mode
+                        && let Some(page) = tab.current_page()
+                        && page.snapshot_id.is_some()
+                        && let Some(form) = page.forms.get(edit.form)
+                        && let Some(field) = form.fields.get(edit.field)
+                        && let Some(dom_id) = field.dom_id.clone()
+                    {
+                        let should_auto_submit =
+                            !form.is_implicit && is_sole_text_input(form, edit.field);
+                        let form_has_password = form
+                            .fields
+                            .iter()
+                            .any(|f| !f.disabled && matches!(f.kind, FieldKind::Password));
+                        let insecure_submit = should_auto_submit
+                            && form_has_password
+                            && form.action.scheme() != "https";
+                        Some((dom_id, should_auto_submit, form_has_password, insecure_submit))
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((dom_id, should_auto_submit, form_has_password, insecure_submit)) =
+                    js_dispatch
+                {
+                    if insecure_submit {
+                        self.status_message = "Błąd: Formularz: Ze względów bezpieczeństwa formularz z hasłem nie może być wysłany przez HTTP".to_string();
+                        return;
+                    }
+                    let status = if edit.is_password {
+                        "Wpisywanie hasła...".to_string()
+                    } else if should_auto_submit {
+                        "Wysyłanie formularza...".to_string()
+                    } else {
+                        "Wpisywanie w pole...".to_string()
+                    };
+                    self.start_js_interaction(
+                        JsAction::TypeText {
+                            dom_id,
+                            text: edit.value,
+                            is_password: edit.is_password,
+                            submit_enter: should_auto_submit,
+                        },
+                        status,
+                        should_auto_submit,
+                        form_has_password || edit.is_password,
+                    );
+                    return;
+                }
+
                 let should_auto_submit = {
                     let Some(page) = self.tab_mut().current_page_mut() else {
                         return;
@@ -2462,7 +2780,7 @@ impl App {
                     if let Some(field) = form.fields.get_mut(edit.field) {
                         field.value = edit.value;
                     }
-                    is_sole_text_input(form, edit.field)
+                    !form.is_implicit && is_sole_text_input(form, edit.field)
                 };
                 self.tab_mut().invalidate_layout();
 
@@ -2604,6 +2922,7 @@ fn build_help_page() -> Page {
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
+        snapshot_id: None,
     }
 }
 
@@ -2654,6 +2973,7 @@ mod tests {
                 blocks: vec![Block::Preformatted("ok".to_string())],
                 reader_blocks: None,
                 forms: Vec::new(),
+        snapshot_id: None,
             })
         }
     }
@@ -2683,6 +3003,7 @@ mod tests {
             ],
             reader_blocks: None,
             forms: Vec::new(),
+        snapshot_id: None,
         }
     }
 
@@ -2708,6 +3029,7 @@ mod tests {
                     blocks: vec![Block::Preformatted("new body".to_string())],
                     reader_blocks: None,
                     forms: Vec::new(),
+        snapshot_id: None,
                 }),
             })
             .unwrap();
@@ -2723,6 +3045,7 @@ mod tests {
                     blocks: vec![Block::Preformatted("old body".to_string())],
                     reader_blocks: None,
                     forms: Vec::new(),
+        snapshot_id: None,
                 }),
             })
             .unwrap();
@@ -2892,6 +3215,7 @@ mod tests {
             ],
             reader_blocks: None,
             forms: Vec::new(),
+        snapshot_id: None,
         };
 
         let mut app = App::new(Arc::new(DummyEngine));
@@ -2961,6 +3285,7 @@ mod tests {
                     blocks: vec![Block::Preformatted(self.0.to_string())],
                     reader_blocks: None,
                     forms: Vec::new(),
+        snapshot_id: None,
                 })
             }
         }
@@ -3168,6 +3493,7 @@ mod tests {
                 method: FormMethod::Post,
                 action: Url::parse("https://example.com/submit").unwrap(),
                 enctype: FormEnctype::UrlEncoded,
+                is_implicit: false,
                 fields: vec![
                     Field {
                         name: "user".into(),
@@ -3175,6 +3501,8 @@ mod tests {
                         value: String::new(),
                         kind: FieldKind::Text,
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                     Field {
                         name: "pass".into(),
@@ -3182,6 +3510,8 @@ mod tests {
                         value: String::new(),
                         kind: FieldKind::Password,
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                     Field {
                         name: "remember".into(),
@@ -3189,6 +3519,8 @@ mod tests {
                         value: "1".into(),
                         kind: FieldKind::Checkbox { checked: false },
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                     Field {
                         name: "plan".into(),
@@ -3196,6 +3528,8 @@ mod tests {
                         value: "free".into(),
                         kind: FieldKind::Radio { checked: true },
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                     Field {
                         name: "plan".into(),
@@ -3203,6 +3537,8 @@ mod tests {
                         value: "pro".into(),
                         kind: FieldKind::Radio { checked: false },
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                     Field {
                         name: "lang".into(),
@@ -3221,9 +3557,12 @@ mod tests {
                             ],
                         },
                         disabled: false,
+                        dom_id: None,
+                        password_len: None,
                     },
                 ],
             }],
+            snapshot_id: None,
         };
 
         let mut app = App::new(Arc::new(DummyEngine));
@@ -3294,6 +3633,7 @@ mod tests {
                     blocks: vec![Block::Paragraph(vec![Span::Text("Zalogowano".into())])],
                     reader_blocks: None,
                     forms: Vec::new(),
+        snapshot_id: None,
                 })
             }
         }
@@ -3314,14 +3654,18 @@ mod tests {
                 method: FormMethod::Post,
                 action: Url::parse("https://example.com/login").unwrap(),
                 enctype: FormEnctype::UrlEncoded,
+                is_implicit: false,
                 fields: vec![Field {
                     name: "pw".into(),
                     label: "Hasło".into(),
                     value: String::new(),
                     kind: FieldKind::Password,
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 }],
             }],
+            snapshot_id: None,
         };
 
         let mut app = App::new(engine);
@@ -3388,6 +3732,7 @@ mod tests {
             ],
             reader_blocks: None,
             forms: Vec::new(),
+        snapshot_id: None,
         };
 
         let mut app = App::new(Arc::new(DummyEngine));
@@ -3763,6 +4108,7 @@ mod tests {
             }])],
             reader_blocks: None,
             forms: Vec::new(),
+        snapshot_id: None,
         });
         app.ensure_layout(60);
 
@@ -3897,6 +4243,7 @@ mod tests {
             blocks,
             reader_blocks: None,
             forms: Vec::new(),
+        snapshot_id: None,
         });
 
         let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
@@ -3953,5 +4300,148 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();
+    }
+
+    #[test]
+    fn js_mode_interacts_masks_passwords_blocks_http_password_submit_handles_stale_and_closes_tabs()
+    {
+        use crate::engine::{Field, FormEnctype, JsAction, JsInteractionOutcome};
+        use std::sync::Mutex;
+
+        struct MockJsEngine {
+            actions: Mutex<Vec<(u64, u64, JsAction)>>,
+            closed_tabs: Mutex<Vec<u64>>,
+            next_outcome: Mutex<Option<JsInteractionOutcome>>,
+        }
+
+        impl Engine for MockJsEngine {
+            fn load(&self, url: &Url) -> Result<Page, EngineError> {
+                Ok(sample_page(url.as_str(), "JS"))
+            }
+
+            fn interact(
+                &self,
+                tab_id: u64,
+                snapshot_id: u64,
+                action: &JsAction,
+            ) -> Result<JsInteractionOutcome, EngineError> {
+                self.actions
+                    .lock()
+                    .unwrap()
+                    .push((tab_id, snapshot_id, action.clone()));
+                Ok(self
+                    .next_outcome
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("mock outcome configured"))
+            }
+
+            fn close_tab(&self, tab_id: u64) {
+                self.closed_tabs.lock().unwrap().push(tab_id);
+            }
+        }
+
+        let js_engine = Arc::new(MockJsEngine {
+            actions: Mutex::new(Vec::new()),
+            closed_tabs: Mutex::new(Vec::new()),
+            next_outcome: Mutex::new(None),
+        });
+
+        let mut app = App::with_engines(
+            Arc::new(DummyEngine),
+            Arc::clone(&js_engine) as Arc<dyn Engine>,
+            true,
+            None,
+        );
+
+        let http_page = Page {
+            url: Url::parse("http://127.0.0.1:8080/login").unwrap(),
+            title: "JS Login".to_string(),
+            blocks: vec![
+                Block::Field { form: 0, field: 0 },
+                Block::Field { form: 0, field: 1 },
+                Block::Paragraph(vec![Span::Clickable {
+                    text: "Bez href".to_string(),
+                    dom_id: "9".to_string(),
+                }]),
+            ],
+            reader_blocks: None,
+            forms: vec![Form {
+                method: FormMethod::Post,
+                action: Url::parse("http://127.0.0.1:8080/login").unwrap(),
+                enctype: FormEnctype::UrlEncoded,
+                is_implicit: false,
+                fields: vec![
+                    Field {
+                        name: "pw".into(),
+                        label: "Hasło".into(),
+                        value: String::new(),
+                        kind: FieldKind::Password,
+                        disabled: false,
+                        dom_id: Some("1".into()),
+                        password_len: Some(0),
+                    },
+                    Field {
+                        name: "go".into(),
+                        label: "Wyślij".into(),
+                        value: "1".into(),
+                        kind: FieldKind::Submit,
+                        disabled: false,
+                        dom_id: Some("2".into()),
+                        password_len: None,
+                    },
+                ],
+            }],
+            snapshot_id: Some(7),
+        };
+
+        app.tab_mut().push_history_page(http_page);
+        app.ensure_layout(60);
+
+        // 1. Submitting password form over HTTP must be blocked in JS mode.
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.status_message.contains("HTTP"));
+        assert!(js_engine.actions.lock().unwrap().is_empty());
+
+        // 2. Clicking clickable element without href sends JsAction::Click and handles Stale refresh.
+        let refreshed_page = Page {
+            url: Url::parse("http://127.0.0.1:8080/login").unwrap(),
+            title: "Odświeżona".to_string(),
+            blocks: vec![Block::Paragraph(vec![Span::Text("Nowy stan".to_string())])],
+            reader_blocks: None,
+            forms: Vec::new(),
+            snapshot_id: Some(8),
+        };
+        *js_engine.next_outcome.lock().unwrap() = Some(JsInteractionOutcome::Stale {
+            page: refreshed_page,
+            reason: "element zmienił swoją treść lub funkcję".to_string(),
+        });
+
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Enter));
+        let msg = app
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        app.tx.send(msg).unwrap();
+        app.poll_loads();
+
+        assert!(app.status_message.contains("Strona zmieniła się"));
+        assert!(app.status_message.contains("odświeżono widok"));
+        assert_eq!(app.current_page().unwrap().snapshot_id, Some(8));
+
+        // 3. Opening and closing a second tab closes its JS context.
+        app.new_tab();
+        let second_tab_id = app.tab().id;
+        app.close_tab();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while js_engine.closed_tabs.lock().unwrap().is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(*js_engine.closed_tabs.lock().unwrap(), vec![second_tab_id]);
     }
 }

@@ -11,6 +11,7 @@ use crate::sanitize::sanitize_inline;
 pub enum Span {
     Text(String),
     Link { text: String, url: Url },
+    Clickable { text: String, dom_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum FieldKind {
     Select { options: Vec<SelectOption> },
     TextArea,
     Submit,
+    Button,
     File,
 }
 
@@ -52,6 +54,9 @@ pub struct Field {
     pub value: String,
     pub kind: FieldKind,
     pub disabled: bool,
+    pub dom_id: Option<String>,
+    /// Masked password length for live JS pages where plaintext is never kept in memory.
+    pub password_len: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +65,8 @@ pub struct Form {
     pub action: Url,
     pub enctype: FormEnctype,
     pub fields: Vec<Field>,
+    /// True for synthetic groups of standalone controls outside any `<form>` in JS mode.
+    pub is_implicit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +110,56 @@ pub struct Page {
     /// Extracted content-only blocks for reader mode, or `None` if no isolated content was found.
     pub reader_blocks: Option<Vec<Block>>,
     pub forms: Vec<Form>,
+    /// Monotonic DOM snapshot token for live JS pages, used to reject stale interactions.
+    pub snapshot_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum JsAction {
+    Click {
+        dom_id: String,
+    },
+    TypeText {
+        dom_id: String,
+        text: String,
+        is_password: bool,
+        submit_enter: bool,
+    },
+    SelectOption {
+        dom_id: String,
+        index: usize,
+    },
+}
+
+impl fmt::Debug for JsAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JsAction::Click { dom_id } => f.debug_struct("Click").field("dom_id", dom_id).finish(),
+            JsAction::TypeText {
+                dom_id,
+                text,
+                is_password,
+                submit_enter,
+            } => f
+                .debug_struct("TypeText")
+                .field("dom_id", dom_id)
+                .field("text", if *is_password { &"[masked]" } else { text })
+                .field("is_password", is_password)
+                .field("submit_enter", submit_enter)
+                .finish(),
+            JsAction::SelectOption { dom_id, index } => f
+                .debug_struct("SelectOption")
+                .field("dom_id", dom_id)
+                .field("index", index)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsInteractionOutcome {
+    Updated(Page),
+    Stale { page: Page, reason: String },
 }
 
 impl Page {
@@ -148,11 +205,28 @@ impl From<NetError> for EngineError {
 pub trait Engine: Send + Sync {
     fn load(&self, url: &Url) -> Result<Page, EngineError>;
 
+    fn load_in_tab(&self, _tab_id: u64, url: &Url) -> Result<Page, EngineError> {
+        self.load(url)
+    }
+
     fn submit(&self, _request: &FormRequest) -> Result<Page, EngineError> {
         Err(EngineError::Form(
             "Wysyłanie formularzy nie jest obsługiwane przez ten silnik".to_string(),
         ))
     }
+
+    fn interact(
+        &self,
+        _tab_id: u64,
+        _snapshot_id: u64,
+        _action: &JsAction,
+    ) -> Result<JsInteractionOutcome, EngineError> {
+        Err(EngineError::Browser(
+            "Interakcja w trybie JS nie jest obsługiwana przez ten silnik".to_string(),
+        ))
+    }
+
+    fn close_tab(&self, _tab_id: u64) {}
 }
 
 /// Builds a browser-compliant HTTP GET or POST request from a parsed [`Form`] and optional
@@ -223,7 +297,7 @@ pub fn build_form_request(
                     serializer.append_pair(&field.name, &field.value);
                 }
             }
-            FieldKind::File => {}
+            FieldKind::Button | FieldKind::File => {}
         }
     }
     let encoded = serializer.finish();
@@ -268,6 +342,7 @@ mod tests {
             method: FormMethod::Post,
             action: Url::parse("https://example.com/submit").unwrap(),
             enctype: FormEnctype::UrlEncoded,
+            is_implicit: false,
             fields: vec![
                 Field {
                     name: "user".into(),
@@ -275,6 +350,8 @@ mod tests {
                     value: "jan kowalski".into(),
                     kind: FieldKind::Text,
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "token".into(),
@@ -282,6 +359,8 @@ mod tests {
                     value: "abc".into(),
                     kind: FieldKind::Hidden,
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "agree".into(),
@@ -289,6 +368,8 @@ mod tests {
                     value: "yes".into(),
                     kind: FieldKind::Checkbox { checked: true },
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "opt_out".into(),
@@ -296,6 +377,8 @@ mod tests {
                     value: "1".into(),
                     kind: FieldKind::Checkbox { checked: false },
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "plan".into(),
@@ -303,6 +386,8 @@ mod tests {
                     value: "free".into(),
                     kind: FieldKind::Radio { checked: false },
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "plan".into(),
@@ -310,6 +395,8 @@ mod tests {
                     value: "pro".into(),
                     kind: FieldKind::Radio { checked: true },
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "ignored".into(),
@@ -317,6 +404,8 @@ mod tests {
                     value: "nope".into(),
                     kind: FieldKind::Text,
                     disabled: true,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "btn".into(),
@@ -324,6 +413,8 @@ mod tests {
                     value: "save".into(),
                     kind: FieldKind::Submit,
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
                 Field {
                     name: "btn".into(),
@@ -331,6 +422,8 @@ mod tests {
                     value: "delete".into(),
                     kind: FieldKind::Submit,
                     disabled: false,
+                    dom_id: None,
+                    password_len: None,
                 },
             ],
         };
@@ -361,6 +454,7 @@ mod tests {
             method: FormMethod::Post,
             action: Url::parse("https://example.com/upload").unwrap(),
             enctype: FormEnctype::Multipart,
+            is_implicit: false,
             fields: vec![],
         };
         let err = build_form_request(&multipart, None, &sample_source()).unwrap_err();
@@ -370,12 +464,15 @@ mod tests {
             method: FormMethod::Post,
             action: Url::parse("https://example.com/upload").unwrap(),
             enctype: FormEnctype::UrlEncoded,
+            is_implicit: false,
             fields: vec![Field {
                 name: "f".into(),
                 label: "File".into(),
                 value: String::new(),
                 kind: FieldKind::File,
                 disabled: false,
+                dom_id: None,
+                password_len: None,
             }],
         };
         let err = build_form_request(&file_form, None, &sample_source()).unwrap_err();
@@ -385,15 +482,32 @@ mod tests {
             method: FormMethod::Post,
             action: Url::parse("http://example.com/login").unwrap(),
             enctype: FormEnctype::UrlEncoded,
+            is_implicit: false,
             fields: vec![Field {
                 name: "pw".into(),
                 label: "Hasło".into(),
                 value: "secret".into(),
                 kind: FieldKind::Password,
                 disabled: false,
+                dom_id: None,
+                password_len: None,
             }],
         };
         let err = build_form_request(&insecure_pw, None, &sample_source()).unwrap_err();
         assert!(err.to_string().contains("HTTP"));
+    }
+
+    #[test]
+    fn js_action_debug_masks_password_text() {
+        let secret = "S3cr3tP@ssw0rd!";
+        let action = JsAction::TypeText {
+            dom_id: "5".into(),
+            text: secret.into(),
+            is_password: true,
+            submit_enter: false,
+        };
+        let dbg = format!("{action:?}");
+        assert!(dbg.contains("[masked]"));
+        assert!(!dbg.contains(secret));
     }
 }

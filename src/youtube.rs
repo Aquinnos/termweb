@@ -184,6 +184,7 @@ pub fn build_results_page(query: &str, videos: &[Video]) -> Page {
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
+        snapshot_id: None,
     }
 }
 
