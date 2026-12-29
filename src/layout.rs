@@ -66,10 +66,20 @@ pub struct SearchMatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedImage {
+    pub url: Url,
+    pub target_index: usize,
+    pub start_line: usize,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageLayout {
     pub width: usize,
     pub lines: Vec<LaidOutLine>,
     pub targets: Vec<Target>,
+    pub images: Vec<PlacedImage>,
 }
 
 impl PageLayout {
@@ -83,6 +93,15 @@ impl PageLayout {
                 return seg.target_index;
             }
             cur_col += w;
+        }
+        for img in &self.images {
+            if img.rows > 0
+                && line_idx >= img.start_line
+                && line_idx < img.start_line.saturating_add(img.rows as usize)
+                && col < img.cols as usize
+            {
+                return Some(img.target_index);
+            }
         }
         None
     }
@@ -185,7 +204,20 @@ pub fn layout_page(page: &Page, width: usize) -> PageLayout {
     layout_page_with_reader(page, width, false)
 }
 
+#[cfg(test)]
 pub fn layout_page_with_reader(page: &Page, width: usize, reader_mode: bool) -> PageLayout {
+    layout_page_with_images(page, width, reader_mode, |_| None)
+}
+
+pub fn layout_page_with_images<F>(
+    page: &Page,
+    width: usize,
+    reader_mode: bool,
+    mut image_size_fn: F,
+) -> PageLayout
+where
+    F: FnMut(&Url) -> Option<(u16, u16)>,
+{
     let max_width = width.max(1);
     let mut builder = LayoutBuilder::new(max_width);
 
@@ -228,6 +260,34 @@ pub fn layout_page_with_reader(page: &Page, width: usize, reader_mode: bool) -> 
                     },
                     url.clone(),
                 );
+                let start_line = builder.lines.len();
+                if let Some((cols, rows)) = image_size_fn(url)
+                    && cols > 0
+                    && rows > 0
+                {
+                    builder.record_target_line(Some(target_index), start_line);
+                    for _ in 0..rows {
+                        builder.lines.push(LaidOutLine {
+                            segments: Vec::new(),
+                            break_from_prev: LineBreakKind::Hard,
+                        });
+                    }
+                    builder.images.push(PlacedImage {
+                        url: url.clone(),
+                        target_index,
+                        start_line,
+                        cols,
+                        rows,
+                    });
+                } else {
+                    builder.images.push(PlacedImage {
+                        url: url.clone(),
+                        target_index,
+                        start_line,
+                        cols: 0,
+                        rows: 0,
+                    });
+                }
                 let number = target_index + 1;
                 let text = if clean_alt.is_empty() {
                     format!("[obraz] [{number}]")
@@ -296,6 +356,7 @@ pub fn layout_page_with_reader(page: &Page, width: usize, reader_mode: bool) -> 
         width: max_width,
         lines: builder.lines,
         targets: builder.targets,
+        images: builder.images,
     }
 }
 
@@ -371,6 +432,7 @@ struct LayoutBuilder {
     max_width: usize,
     lines: Vec<LaidOutLine>,
     targets: Vec<Target>,
+    images: Vec<PlacedImage>,
 }
 
 impl LayoutBuilder {
@@ -379,6 +441,7 @@ impl LayoutBuilder {
             max_width,
             lines: Vec::new(),
             targets: Vec::new(),
+            images: Vec::new(),
         }
     }
 
@@ -908,5 +971,40 @@ mod tests {
         assert_eq!(layout.target_at(0, 14), Some(0));
         assert_eq!(layout.target_at(0, 15), None);
         assert_eq!(layout.target_at(99, 0), None);
+    }
+
+    #[test]
+    fn reserves_inline_image_rows_and_maps_clicks_to_image_target() {
+        let img_url = Url::parse("https://example.com/photo.png").unwrap();
+        let page = Page {
+            url: Url::parse("https://example.com/").unwrap(),
+            title: "Img".to_string(),
+            blocks: vec![
+                Block::Paragraph(vec![Span::Text("Wstęp".to_string())]),
+                Block::Image {
+                    alt: "Zdjęcie".to_string(),
+                    url: img_url.clone(),
+                },
+            ],
+            reader_blocks: None,
+            forms: Vec::new(),
+        };
+
+        let layout = layout_page_with_images(&page, 40, false, |url| {
+            (*url == img_url).then_some((12, 4))
+        });
+        assert_eq!(layout.images.len(), 1);
+        assert_eq!(layout.images[0].start_line, 2);
+        assert_eq!(layout.images[0].cols, 12);
+        assert_eq!(layout.images[0].rows, 4);
+        assert_eq!(layout.targets[0].line, 2);
+        assert_eq!(line_text(&layout.lines[6]), "[obraz: Zdjęcie] [1]");
+
+        // Clicks inside the reserved 12x4 image area hit target 0.
+        assert_eq!(layout.target_at(2, 0), Some(0));
+        assert_eq!(layout.target_at(5, 11), Some(0));
+        assert_eq!(layout.target_at(5, 12), None);
+        // Click on the caption line below also hits target 0.
+        assert_eq!(layout.target_at(6, 2), Some(0));
     }
 }

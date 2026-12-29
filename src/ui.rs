@@ -1,9 +1,11 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Position};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui_image::sliced::{SignedPosition, SlicedImage};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use url::Url;
 
 use crate::app::{App, Mode};
 use crate::layout::{LaidOutLine, SearchMatch, SegmentStyle, Target, TargetKind};
@@ -267,12 +269,25 @@ fn render_content(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::R
     let current_scroll = app.scroll();
 
     let _ = app.ensure_layout(inner_width);
+    let mut visible_images: Vec<(Url, usize)> = Vec::new();
+    let mut effective_scroll = 0usize;
     let visible: Vec<Line<'static>> = if let Some(layout) = app.current_layout() {
         let total = layout.lines.len();
         let max_scroll = total.saturating_sub(viewport_height);
         let scroll = current_scroll.min(max_scroll);
+        effective_scroll = scroll;
         let search_matches = app.search_matches();
         let active_match = app.active_search_match();
+
+        let view_end = scroll.saturating_add(viewport_height);
+        for img in &layout.images {
+            if img.rows > 0
+                && img.start_line < view_end
+                && img.start_line.saturating_add(img.rows as usize) > scroll
+            {
+                visible_images.push((img.url.clone(), img.start_line));
+            }
+        }
 
         let rendered: Vec<Line<'static>> = layout
             .lines
@@ -306,6 +321,29 @@ fn render_content(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::R
 
     let widget = Paragraph::new(visible).block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(widget, area);
+
+    let max_cols = inner_width.min(u16::MAX as usize) as u16;
+    app.request_visible_images(effective_scroll, viewport_height, max_cols);
+
+    if app.images_enabled() && inner_width > 0 && inner_height > 0 && !visible_images.is_empty() {
+        let content_inner = Rect::new(
+            area.x.saturating_add(1),
+            area.y.saturating_add(1),
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+        for (url, start_line) in visible_images {
+            let rel_y = (start_line as isize)
+                .saturating_sub(effective_scroll as isize)
+                .clamp(i16::MIN as isize, i16::MAX as isize) as i16;
+            if let Some(sliced) = app.image_protocol_for(&url, max_cols) {
+                frame.render_widget(
+                    SlicedImage::new(sliced, SignedPosition::from((0i16, rel_y))),
+                    content_inner,
+                );
+            }
+        }
+    }
 }
 
 fn render_line_spans(
@@ -454,6 +492,15 @@ fn format_status_bar_line(app: &App, max_width: usize) -> String {
     let status = sanitize_inline(&app.status_message);
     let engine_badge = if app.js_mode() { "[JS]" } else { "[HTML]" };
     let reader_badge = if app.reader_mode() { " [TREŚĆ]" } else { "" };
+    let images_badge = if app.images_supported() {
+        if app.images_enabled() {
+            " [OBR]"
+        } else {
+            " [OBR OFF]"
+        }
+    } else {
+        ""
+    };
     let mouse_badge = if app.mouse_capture { "" } else { " [MYSZ OFF]" };
     let loading_badge = if app.loading() { " [..]" } else { "" };
     let download_badge = match app.active_download_info() {
@@ -467,8 +514,9 @@ fn format_status_bar_line(app: &App, max_width: usize) -> String {
         }
         None => String::new(),
     };
-    let left =
-        format!("{engine_badge}{reader_badge}{mouse_badge}{loading_badge}{download_badge} {status}");
+    let left = format!(
+        "{engine_badge}{reader_badge}{images_badge}{mouse_badge}{loading_badge}{download_badge} {status}"
+    );
     let right = " | ? pomoc | q wyjście";
 
     if max_width == 0 {

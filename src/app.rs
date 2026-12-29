@@ -6,13 +6,16 @@ use std::thread;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui_image::picker::Picker;
+use ratatui_image::sliced::SlicedProtocol;
 use url::Url;
 
 use crate::engine::{
     Block, Engine, EngineError, FieldKind, Form, FormMethod, Page, Span, build_form_request,
 };
+use crate::images::{ImageManager, VIEWPORT_MARGIN_LINES};
 use crate::layout::{
-    PageLayout, SearchMatch, Target, TargetKind, find_matches, layout_page_with_reader,
+    PageLayout, SearchMatch, Target, TargetKind, find_matches, layout_page_with_images,
 };
 use crate::media::{MediaError, MediaKind};
 use crate::net::{self, DownloadOffer, HttpClient, MAX_DOWNLOAD_BYTES, NetError};
@@ -141,6 +144,7 @@ struct CachedLayout {
     page_id: u64,
     width: usize,
     reader_mode: bool,
+    image_layout_gen: u64,
     layout: PageLayout,
 }
 
@@ -156,7 +160,7 @@ struct Tab {
     search_query: Option<String>,
     search_matches: Vec<SearchMatch>,
     search_match_index: Option<usize>,
-    search_cache_key: Option<(u64, usize, bool)>,
+    search_cache_key: Option<(u64, usize, bool, u64)>,
     address_bar: String,
     scroll: usize,
     total_lines: usize,
@@ -307,27 +311,39 @@ impl Tab {
         Some((title, from_post))
     }
 
-    fn ensure_layout(&mut self, width: usize) -> Option<&PageLayout> {
+    fn ensure_layout(
+        &mut self,
+        width: usize,
+        image_layout_gen: u64,
+        image_manager: &ImageManager,
+    ) -> Option<&PageLayout> {
         let effective_width = width.max(1);
         let page_id = self.page_id;
         let reader_mode = self.reader_mode;
         let current_page = self.current_page()?;
 
         let cache_hit = self.cached_layout.as_ref().is_some_and(|c| {
-            c.page_id == page_id && c.width == effective_width && c.reader_mode == reader_mode
+            c.page_id == page_id
+                && c.width == effective_width
+                && c.reader_mode == reader_mode
+                && c.image_layout_gen == image_layout_gen
         });
 
         if !cache_hit {
-            let layout = layout_page_with_reader(current_page, effective_width, reader_mode);
+            let max_cols = effective_width.min(u16::MAX as usize) as u16;
+            let layout = layout_page_with_images(current_page, effective_width, reader_mode, |url| {
+                image_manager.cell_size_for(url, max_cols)
+            });
             self.cached_layout = Some(CachedLayout {
                 page_id,
                 width: effective_width,
                 reader_mode,
+                image_layout_gen,
                 layout,
             });
         }
 
-        let key = (page_id, effective_width, reader_mode);
+        let key = (page_id, effective_width, reader_mode, image_layout_gen);
         if self.search_cache_key != Some(key) {
             if let Some(ref query) = self.search_query {
                 if let Some(ref cached) = self.cached_layout {
@@ -376,6 +392,9 @@ pub struct App {
     next_download_id: u64,
     active_download: Option<ActiveDownload>,
     pending_confirm: Option<ConfirmAction>,
+    image_manager: ImageManager,
+    image_layout_gen: u64,
+    needs_graphics_clear: bool,
 
     pub mode: Mode,
     pub address_input: String,
@@ -435,6 +454,9 @@ impl App {
             next_download_id: 0,
             active_download: None,
             pending_confirm: None,
+            image_manager: ImageManager::new(None, false, None),
+            image_layout_gen: 0,
+            needs_graphics_clear: false,
             mode: Mode::Normal,
             address_input: String::new(),
             address_cursor: 0,
@@ -473,8 +495,97 @@ impl App {
     }
 
     pub fn set_downloader(&mut self, client: Arc<HttpClient>, download_dir: Option<PathBuf>) {
+        self.image_manager.set_client(Arc::clone(&client));
         self.http_client = Some(client);
         self.download_dir = download_dir;
+    }
+
+    pub fn set_image_picker(&mut self, picker: Option<Picker>, disabled_by_flag: bool) {
+        self.image_manager =
+            ImageManager::new(picker, disabled_by_flag, self.http_client.clone());
+        self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
+    }
+
+    pub fn images_supported(&self) -> bool {
+        self.image_manager.is_supported()
+    }
+
+    pub fn images_enabled(&self) -> bool {
+        self.image_manager.is_enabled()
+    }
+
+    pub fn images_is_kitty(&self) -> bool {
+        self.image_manager.is_kitty()
+    }
+
+    pub fn images_is_tmux(&self) -> bool {
+        self.image_manager.is_tmux()
+    }
+
+    pub fn toggle_images(&mut self) {
+        match self.image_manager.toggle() {
+            Ok(true) => {
+                self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
+                self.status_message = "Obrazki w treści: włączone ('i' wyłącza).".to_string();
+            }
+            Ok(false) => {
+                self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
+                self.needs_graphics_clear = true;
+                self.status_message = "Obrazki w treści: wyłączone ('i' włącza).".to_string();
+            }
+            Err(msg) => {
+                self.status_message = msg.to_string();
+            }
+        }
+    }
+
+    pub fn invalidate_image_transmissions(&mut self) {
+        self.image_manager.invalidate_transmissions();
+        self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
+    }
+
+    pub fn take_needs_graphics_clear(&mut self) -> bool {
+        std::mem::take(&mut self.needs_graphics_clear)
+    }
+
+    pub fn request_visible_images(
+        &mut self,
+        scroll: usize,
+        viewport_height: usize,
+        max_cols: u16,
+    ) {
+        if !self.image_manager.is_enabled() || max_cols == 0 {
+            return;
+        }
+        let min_line = scroll.saturating_sub(VIEWPORT_MARGIN_LINES);
+        let max_line = scroll
+            .saturating_add(viewport_height)
+            .saturating_add(VIEWPORT_MARGIN_LINES);
+
+        let urls: Vec<Url> = self
+            .tab()
+            .cached_layout
+            .as_ref()
+            .map(|c| {
+                c.layout
+                    .images
+                    .iter()
+                    .filter(|img| {
+                        img.start_line.saturating_add(img.rows as usize) >= min_line
+                            && img.start_line <= max_line
+                    })
+                    .map(|img| img.url.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !urls.is_empty() {
+            self.image_manager.request_images(&urls, max_cols);
+        }
+    }
+
+    pub fn image_protocol_for(&mut self, url: &Url, max_cols: u16) -> Option<&SlicedProtocol> {
+        self.image_manager.protocol_for(url, max_cols)
     }
 
     pub fn set_cookie_warning(&mut self, msg: String) {
@@ -600,7 +711,9 @@ impl App {
 
     /// Computes or returns the cached layout for the active tab's `(page_id, width)` pair.
     pub fn ensure_layout(&mut self, width: usize) -> Option<&PageLayout> {
-        self.tab_mut().ensure_layout(width)
+        let layout_gen = self.image_layout_gen;
+        let idx = self.active_tab;
+        self.tabs[idx].ensure_layout(width, layout_gen, &self.image_manager)
     }
 
     pub fn open_url(&mut self, url: Url) {
@@ -733,6 +846,9 @@ impl App {
         self.tabs.push(Tab::new(id, self.default_js_mode));
         self.active_tab = self.tabs.len() - 1;
         self.link_number_buf.clear();
+        if self.images_enabled() && !self.images_is_kitty() {
+            self.needs_graphics_clear = true;
+        }
         self.status_message = format!("Nowa karta ({}/{})", self.active_tab + 1, self.tabs.len());
     }
 
@@ -746,6 +862,9 @@ impl App {
             self.active_tab = self.tabs.len() - 1;
         }
         self.link_number_buf.clear();
+        if self.images_enabled() && !self.images_is_kitty() {
+            self.needs_graphics_clear = true;
+        }
         self.status_message = format!("Zamknięto kartę ({}/{})", self.active_tab + 1, self.tabs.len());
     }
 
@@ -759,6 +878,9 @@ impl App {
             self.active_tab - 1
         };
         self.link_number_buf.clear();
+        if self.images_enabled() && !self.images_is_kitty() {
+            self.needs_graphics_clear = true;
+        }
         self.status_message = format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
     }
 
@@ -768,6 +890,9 @@ impl App {
         }
         self.active_tab = (self.active_tab + 1) % self.tabs.len();
         self.link_number_buf.clear();
+        if self.images_enabled() && !self.images_is_kitty() {
+            self.needs_graphics_clear = true;
+        }
         self.status_message = format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
     }
 
@@ -1621,6 +1746,10 @@ impl App {
                 }
             }
         }
+
+        if self.image_manager.poll() {
+            self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
+        }
     }
 
     pub fn go_back(&mut self) {
@@ -1730,6 +1859,9 @@ impl App {
                         }
                         self.active_tab = tab_idx;
                         self.link_number_buf.clear();
+                        if self.images_enabled() && !self.images_is_kitty() {
+                            self.needs_graphics_clear = true;
+                        }
                         self.status_message =
                             format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
                     }
@@ -1783,6 +1915,9 @@ impl App {
             )
         };
         self.link_number_buf.clear();
+        if self.images_enabled() && !self.images_is_kitty() {
+            self.needs_graphics_clear = true;
+        }
 
         if !enabled {
             self.status_message = "Tryb samej treści: wyłączony.".to_string();
@@ -1823,7 +1958,7 @@ impl App {
             .cached_layout
             .as_ref()
             .map_or(80, |c| c.width);
-        let _ = self.tab_mut().ensure_layout(width);
+        let _ = self.ensure_layout(width);
     }
 
     fn commit_search(&mut self) {
@@ -1981,6 +2116,7 @@ impl App {
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('J') => self.toggle_js_mode(),
             KeyCode::Char('r') => self.toggle_reader_mode(),
+            KeyCode::Char('i') => self.toggle_images(),
             KeyCode::Char('m') => self.toggle_mouse_capture(),
             KeyCode::Char('f') => self.start_search(),
             KeyCode::Char('n') => self.search_next(),
@@ -2434,6 +2570,7 @@ fn build_help_page() -> Page {
         ("g /", "Edycja adresu, zapytania lub :yt <fraza> (Tab uzupełnia z historii i zakładek)"),
         ("f / Ctrl+F", "Szukanie tekstu na stronie (n/N kolejne/poprzednie, Esc kończy)"),
         ("r", "Przełącz tryb samej treści"),
+        ("i", "Włącz / wyłącz obrazki w treści strony"),
         ("m", "Włącz / wyłącz przechwytywanie myszy (zaznaczanie tekstu)"),
         ("Mysz", "Kółko przewija; kliknięcie otwiera link, obraz, pole lub kartę"),
         ("Tab / Shift+Tab", "Wybór kolejnego / poprzedniego linku lub pola"),
@@ -3676,6 +3813,145 @@ mod tests {
         assert!(app.status_message.contains("Anulowano pobieranie"));
         assert!(!tmp.path().join("slow.bin").exists());
 
+        let _ = server.join();
+    }
+
+    #[test]
+    fn inline_images_lazy_load_near_viewport_render_partial_scroll_and_toggle() {
+        use image::{ImageBuffer, ImageFormat, Rgba};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui_image::picker::ProtocolType;
+        use std::io::{Cursor, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        let mut png_buf = Cursor::new(Vec::new());
+        let img: image::DynamicImage =
+            ImageBuffer::from_pixel(40, 80, Rgba([10u8, 180, 220, 255])).into();
+        img.write_to(&mut png_buf, ImageFormat::Png).unwrap();
+        let png = png_buf.into_inner();
+
+        let near_hits = Arc::new(AtomicUsize::new(0));
+        let far_hits = Arc::new(AtomicUsize::new(0));
+        let near_hits_srv = Arc::clone(&near_hits);
+        let far_hits_srv = Arc::clone(&far_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("/near.png") {
+                        near_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    } else if req.contains("/far.png") {
+                        far_hits_srv.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = s.write_all(header.as_bytes());
+                    let _ = s.write_all(&png);
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let near_url = Url::parse(&format!("http://{addr}/near.png")).unwrap();
+        let far_url = Url::parse(&format!("http://{addr}/far.png")).unwrap();
+
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let client = Arc::new(HttpClient::new().unwrap());
+
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.set_downloader(client, None);
+        app.set_image_picker(Some(picker), false);
+
+        let mut blocks = vec![Block::Image {
+            alt: "Bliski".into(),
+            url: near_url.clone(),
+        }];
+        for idx in 0..80 {
+            blocks.push(Block::Paragraph(vec![Span::Text(format!("Linia {idx}"))]));
+        }
+        blocks.push(Block::Image {
+            alt: "Daleki".into(),
+            url: far_url,
+        });
+
+        app.tab_mut().push_history_page(Page {
+            url: Url::parse("https://example.com/gallery").unwrap(),
+            title: "Galeria".into(),
+            blocks,
+            reader_blocks: None,
+            forms: Vec::new(),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 14)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.image_manager.cell_size_for(&near_url, 58).is_none() && Instant::now() < deadline
+        {
+            app.poll_loads();
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(near_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            far_hits.load(Ordering::Relaxed),
+            0,
+            "far off-screen image must not be fetched yet"
+        );
+
+        // Render with image ready -> Kitty Unicode placeholder appears in buffer.
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let has_placeholder = |term: &Terminal<TestBackend>| {
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|c| c.symbol().contains('\u{10EEEE}'))
+        };
+        assert!(has_placeholder(&terminal));
+
+        // Partial scroll: scroll down 2 lines so top of image is clipped.
+        app.tab_mut().scroll = 2;
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(has_placeholder(&terminal));
+
+        // Toggle images off with 'i' -> clears placeholders and requests graphics clear.
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(!app.images_enabled());
+        assert!(app.take_needs_graphics_clear());
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(!has_placeholder(&terminal));
+
+        // Toggle back on and scroll to bottom -> far image is now fetched.
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(app.images_enabled());
+        app.tab_mut().scroll = 150;
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while far_hits.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            app.poll_loads();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(far_hits.load(Ordering::Relaxed), 1);
+
+        stop.store(true, Ordering::Relaxed);
         let _ = server.join();
     }
 }

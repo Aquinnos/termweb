@@ -1,5 +1,6 @@
 mod app;
 mod engine;
+mod images;
 mod layout;
 mod media;
 mod net;
@@ -18,20 +19,24 @@ use crossterm::cursor;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use ratatui_image::picker::{Picker, ProtocolType};
 use url::Url;
 
 use crate::app::App;
 use crate::engine::firefox::FirefoxEngine;
 use crate::engine::static_html::StaticHtml;
+use crate::images::ImageMode;
 use crate::media::{MediaError, MediaKind, TermEnv, VideoMode};
 use crate::net::CookieJar;
 use crate::sanitize::sanitize_inline;
 
-const USAGE: &str = "Użycie: termweb [--video drm|kitty|sixel|tct] [--js] [adres]";
+const USAGE: &str =
+    "Użycie: termweb [--video drm|kitty|sixel|tct] [--images auto|on|off|kitty|iterm2|sixel] [--js] [adres]";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct CliArgs {
     video_mode: Option<VideoMode>,
+    image_mode: ImageMode,
     js_mode: bool,
     initial_address: Option<String>,
 }
@@ -72,6 +77,28 @@ where
                 .parse::<VideoMode>()
                 .map_err(|err| format!("{err}\n{USAGE}"))?;
             parsed.video_mode = Some(mode);
+            continue;
+        }
+
+        if !positional_only && arg == "--images" {
+            let Some(val) = iter.next() else {
+                return Err(format!("Brak wartości dla --images.\n{USAGE}"));
+            };
+            let mode = val
+                .as_ref()
+                .parse::<ImageMode>()
+                .map_err(|err| format!("{err}\n{USAGE}"))?;
+            parsed.image_mode = mode;
+            continue;
+        }
+
+        if !positional_only
+            && let Some(val) = arg.strip_prefix("--images=")
+        {
+            let mode = val
+                .parse::<ImageMode>()
+                .map_err(|err| format!("{err}\n{USAGE}"))?;
+            parsed.image_mode = mode;
             continue;
         }
 
@@ -118,6 +145,12 @@ fn main() -> ExitCode {
 
     let term_env = TermEnv::from_env();
     let video_mode = media::detect_mode(cli.video_mode, &term_env);
+    // Query terminal graphics capabilities BEFORE ratatui::init() enters raw mode.
+    let image_picker = images::detect_picker(cli.image_mode, &term_env);
+    let clear_kitty_on_exit = image_picker
+        .as_ref()
+        .is_some_and(|p| p.protocol_type() == ProtocolType::Kitty);
+    let clear_tmux_on_exit = image_picker.as_ref().is_some_and(Picker::tmux_detected);
 
     let (cookies, cookies_save_path, cookie_startup_error) = load_initial_cookies();
 
@@ -146,6 +179,7 @@ fn main() -> ExitCode {
     );
     app.set_history_path(history_path);
     app.set_downloader(static_engine.client(), download_dir);
+    app.set_image_picker(image_picker, cli.image_mode == ImageMode::Off);
     if let Some(url) = initial_url {
         app.open_url(url);
     }
@@ -154,11 +188,13 @@ fn main() -> ExitCode {
     }
 
     // ratatui::init() installs a panic hook that calls ratatui::restore().
-    // Wrap it so mouse capture is also disabled on panic before leaving the alternate screen.
+    // Wrap it so Kitty graphics and mouse capture are cleared on panic before leaving alt screen.
     let mut terminal = ratatui::init();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
+        let mut stdout = io::stdout();
+        let _ = images::write_clear_graphics(&mut stdout, clear_kitty_on_exit, clear_tmux_on_exit);
+        let _ = execute!(stdout, DisableMouseCapture);
         prev_hook(info);
     }));
     if app.mouse_capture {
@@ -167,7 +203,7 @@ fn main() -> ExitCode {
 
     let run_result = run_loop(&mut terminal, &mut app, video_mode, &term_env, &signals);
     app.cancel_active_download_for_exit();
-    restore_terminal();
+    restore_terminal(clear_kitty_on_exit, clear_tmux_on_exit);
     firefox_engine.shutdown();
 
     if let Some(ref path) = cookies_save_path
@@ -206,8 +242,10 @@ fn load_initial_cookies() -> (Arc<CookieJar>, Option<std::path::PathBuf>, Option
     }
 }
 
-fn restore_terminal() {
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+fn restore_terminal(clear_kitty: bool, is_tmux: bool) {
+    let mut stdout = io::stdout();
+    let _ = images::write_clear_graphics(&mut stdout, clear_kitty, is_tmux);
+    let _ = execute!(stdout, DisableMouseCapture);
     ratatui::restore();
 }
 
@@ -227,7 +265,19 @@ fn run_loop(
 
         app.poll_loads();
 
+        if app.take_needs_graphics_clear() {
+            let mut stdout = io::stdout();
+            let _ = images::write_clear_graphics(
+                &mut stdout,
+                app.images_is_kitty(),
+                app.images_is_tmux(),
+            );
+            terminal.clear()?;
+        }
+
         if let Some(pending) = app.take_pending_play() {
+            let clear_kitty = app.images_is_kitty() || video_mode == VideoMode::Kitty;
+            let is_tmux = app.images_is_tmux();
             let play_result = play_with_suspended_tui(
                 terminal,
                 &pending.url,
@@ -236,7 +286,10 @@ fn run_loop(
                 term_env,
                 &signals.interrupt,
                 mouse_enabled,
+                clear_kitty,
+                is_tmux,
             )?;
+            app.invalidate_image_transmissions();
             app.finish_play(&pending.url, play_result);
         }
 
@@ -271,6 +324,7 @@ fn run_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn play_with_suspended_tui(
     terminal: &mut ratatui::DefaultTerminal,
     url: &Url,
@@ -279,8 +333,11 @@ fn play_with_suspended_tui(
     env: &TermEnv,
     interrupt: &AtomicBool,
     mouse_enabled: bool,
+    clear_kitty: bool,
+    is_tmux: bool,
 ) -> io::Result<Result<(), MediaError>> {
     let mut stdout = io::stdout();
+    let _ = images::write_clear_graphics(&mut stdout, clear_kitty, is_tmux);
     if mouse_enabled {
         execute!(stdout, DisableMouseCapture)?;
     }
@@ -293,7 +350,9 @@ fn play_with_suspended_tui(
     // Ctrl+C while mpv owns the terminal stops mpv, not termweb.
     interrupt.store(false, Ordering::Relaxed);
 
+    let _ = images::write_clear_graphics(&mut stdout, clear_kitty, is_tmux);
     execute!(stdout, EnterAlternateScreen)?;
+    let _ = images::write_clear_graphics(&mut stdout, clear_kitty, is_tmux);
     enable_raw_mode()?;
     if mouse_enabled {
         execute!(stdout, EnableMouseCapture)?;
@@ -343,6 +402,7 @@ mod tests {
             parse_args(["https://example.com"]).unwrap(),
             CliArgs {
                 video_mode: None,
+                image_mode: ImageMode::Auto,
                 js_mode: false,
                 initial_address: Some("https://example.com".to_owned()),
             }
@@ -350,43 +410,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_video_flag_in_both_forms_and_positions() {
+    fn parses_video_and_images_flags_in_both_forms_and_positions() {
         assert_eq!(
             parse_args(["--video", "kitty", "https://example.com"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Kitty),
+                image_mode: ImageMode::Auto,
                 js_mode: false,
                 initial_address: Some("https://example.com".to_owned()),
             }
         );
         assert_eq!(
-            parse_args(["https://example.com", "--video=tct"]).unwrap(),
+            parse_args(["https://example.com", "--video=tct", "--images=kitty"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Tct),
+                image_mode: ImageMode::Kitty,
                 js_mode: false,
                 initial_address: Some("https://example.com".to_owned()),
             }
         );
         assert_eq!(
-            parse_args(["--video", "drm"]).unwrap(),
+            parse_args(["--video", "drm", "--images", "off"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Drm),
+                image_mode: ImageMode::Off,
                 js_mode: false,
                 initial_address: None,
             }
         );
         assert_eq!(
-            parse_args(["--video=sixel"]).unwrap(),
+            parse_args(["--video=sixel", "--images=on"]).unwrap(),
             CliArgs {
                 video_mode: Some(VideoMode::Sixel),
+                image_mode: ImageMode::On,
                 js_mode: false,
                 initial_address: None,
             }
         );
         assert_eq!(
-            parse_args(["--js", "https://example.com"]).unwrap(),
+            parse_args(["--js", "--images", "iterm2", "https://example.com"]).unwrap(),
             CliArgs {
                 video_mode: None,
+                image_mode: ImageMode::Iterm2,
                 js_mode: true,
                 initial_address: Some("https://example.com".to_owned()),
             }
@@ -406,6 +471,14 @@ mod tests {
         let invalid = parse_args(["--video", "vulkan"]).unwrap_err();
         assert!(invalid.contains("Nieznany tryb wideo"));
         assert!(invalid.contains("Użycie:"));
+
+        let missing_img = parse_args(["--images"]).unwrap_err();
+        assert!(missing_img.contains("Brak wartości"));
+        assert!(missing_img.contains("Użycie:"));
+
+        let invalid_img = parse_args(["--images=ascii"]).unwrap_err();
+        assert!(invalid_img.contains("Nieznany tryb obrazków"));
+        assert!(invalid_img.contains("Użycie:"));
 
         let extra = parse_args(["https://a.example", "https://b.example"]).unwrap_err();
         assert!(extra.contains("Za dużo argumentów"));

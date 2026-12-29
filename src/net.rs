@@ -600,6 +600,35 @@ impl HttpClient {
         self.send_with_redirects(FormMethod::Get, url, None, false)
     }
 
+    /// Fetches raw bytes over HTTP(S) using the shared client (cookies, timeout, redirect limit),
+    /// rejecting responses larger than `max_bytes`.
+    pub fn fetch_bytes(&self, url: &Url, max_bytes: usize) -> Result<Vec<u8>, NetError> {
+        let response = self.open_get_stream(&self.client, url, None)?;
+        let declared_len = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| response.content_length());
+        if let Some(len) = declared_len
+            && len > max_bytes as u64
+        {
+            return Err(NetError::ResponseTooLarge {
+                limit_bytes: max_bytes,
+            });
+        }
+
+        let mut buf = Vec::new();
+        let mut limited = response.take((max_bytes as u64).saturating_add(1));
+        limited.read_to_end(&mut buf).map_err(NetError::Io)?;
+        if buf.len() > max_bytes {
+            return Err(NetError::ResponseTooLarge {
+                limit_bytes: max_bytes,
+            });
+        }
+        Ok(buf)
+    }
+
     /// Probes a URL with GET (without reading the body) to determine filename and size
     /// before prompting the user for download confirmation.
     pub fn probe_download(&self, url: &Url) -> Result<DownloadOffer, NetError> {
@@ -1813,6 +1842,67 @@ mod tests {
         assert!(matches!(
             client.download_to_dir(&bad_url, "passwd", tmp.path(), 1024, &cancel, |_, _| {}),
             Err(NetError::UnsupportedScheme(_))
+        ));
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn fetch_bytes_enforces_scheme_cookies_redirects_and_size_limit() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            // 1. Set cookie and redirect to /img
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nSet-Cookie: sid=ok; Path=/\r\nLocation: /img\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            // 2. Serve /img only if cookie was sent
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("sid=ok") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+            // 3. Oversized response without Content-Length
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n0123456789",
+                );
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let bad = Url::parse("file:///etc/passwd").unwrap();
+        assert!(matches!(
+            client.fetch_bytes(&bad, 1024),
+            Err(NetError::UnsupportedScheme(_))
+        ));
+
+        let start = Url::parse(&format!("http://{addr}/start")).unwrap();
+        assert_eq!(client.fetch_bytes(&start, 1024).unwrap(), b"DATA");
+
+        let big = Url::parse(&format!("http://{addr}/big")).unwrap();
+        assert!(matches!(
+            client.fetch_bytes(&big, 5),
+            Err(NetError::ResponseTooLarge { limit_bytes: 5 })
         ));
 
         let _ = server.join();
