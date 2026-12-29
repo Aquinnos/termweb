@@ -8,6 +8,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use url::Url;
 
 use crate::app::{App, Mode};
+use crate::i18n::{self, Language};
 use crate::layout::{LaidOutLine, SearchMatch, SegmentStyle, Target, TargetKind};
 use crate::net::format_byte_size;
 use crate::sanitize::sanitize_inline;
@@ -59,6 +60,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 fn render_address_suggestions(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::Rect) {
+    let t = i18n::strings(app.language());
     let inner_width = area.width.saturating_sub(2) as usize;
     let max_rows = area.height.saturating_sub(2) as usize;
 
@@ -68,7 +70,11 @@ fn render_address_suggestions(frame: &mut Frame<'_>, app: &App, area: ratatui::l
         .take(max_rows)
         .enumerate()
         .map(|(idx, item)| {
-            let tag = if item.is_bookmark { "[Z]" } else { "[H]" };
+            let tag = if item.is_bookmark {
+                t.suggestion_bookmark_tag
+            } else {
+                t.suggestion_history_tag
+            };
             let raw = if item.title.is_empty() || item.title == item.url {
                 format!("{tag} {}", sanitize_inline(&item.url))
             } else {
@@ -93,7 +99,7 @@ fn render_address_suggestions(frame: &mut Frame<'_>, app: &App, area: ratatui::l
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Podpowiedzi [Tab / Shift+Tab] ")
+        .title(t.suggestions_title)
         .border_style(Style::default().fg(Color::DarkGray));
     let widget = Paragraph::new(lines).block(block);
     frame.render_widget(widget, area);
@@ -139,24 +145,42 @@ fn render_tab_bar(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::R
     frame.render_widget(widget, area);
 }
 
+fn format_field_bar_title(
+    is_password: bool,
+    raw_label: &str,
+    lang: Language,
+    max_width: usize,
+) -> String {
+    let t = i18n::strings(lang);
+    let kind = if is_password {
+        t.field_password_label
+    } else {
+        t.field_generic_label
+    };
+    let suffix = t.field_title_suffix;
+    let label = sanitize_inline(raw_label);
+    if label.is_empty() {
+        return format!(" {kind}{suffix}");
+    }
+    // " {kind} ({label}){suffix}" -> fixed overhead is 4 (" ", " (", ")") + kind + suffix
+    let overhead = 4 + kind.width() + suffix.width();
+    if max_width > overhead + 1 {
+        let fitted = truncate_for_width(&label, max_width - overhead);
+        format!(" {kind} ({fitted}){suffix}")
+    } else {
+        format!(" {kind}{suffix}")
+    }
+}
+
 fn render_address_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::Rect) {
+    let lang = app.language();
+    let t = i18n::strings(lang);
     let inner_width = area.width.saturating_sub(2) as usize;
 
     if app.mode == Mode::EditingField
         && let Some(edit) = &app.field_edit
     {
-        let label = sanitize_inline(&edit.label);
-        let title = if edit.is_password {
-            if label.is_empty() {
-                " Hasło [Enter: zatwierdź | Esc: anuluj] ".to_string()
-            } else {
-                format!(" Hasło ({label}) [Enter: zatwierdź | Esc: anuluj] ")
-            }
-        } else if label.is_empty() {
-            " Pole [Enter: zatwierdź | Esc: anuluj] ".to_string()
-        } else {
-            format!(" Pole ({label}) [Enter: zatwierdź | Esc: anuluj] ")
-        };
+        let title = format_field_bar_title(edit.is_password, &edit.label, lang, inner_width);
 
         let border_style = Style::default()
             .fg(Color::Yellow)
@@ -190,7 +214,7 @@ fn render_address_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::R
             .add_modifier(Modifier::BOLD);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" Szukaj na stronie [Enter: szukaj | Esc: zakończ] ")
+            .title(t.search_title)
             .border_style(border_style);
 
         let clean = sanitize_inline(&app.search_input);
@@ -208,9 +232,9 @@ fn render_address_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::R
 
     let is_editing = app.mode == Mode::EditingAddress;
     let title = if is_editing {
-        " Adres, zapytanie lub :yt <fraza> [Tab: uzupełnij | Enter: otwórz | Esc: anuluj] "
+        t.addr_title_editing
     } else {
-        " Adres [g lub /: edytuj] "
+        t.addr_title_normal
     };
 
     let border_style = if is_editing {
@@ -311,10 +335,11 @@ fn render_content(frame: &mut Frame<'_>, app: &mut App, area: ratatui::layout::R
         rendered
     } else {
         app.set_layout_metrics(1, 0);
+        let t = i18n::strings(app.language());
         let hint = if app.loading() {
-            "Ładowanie strony..."
+            t.content_loading_hint
         } else {
-            "Wciśnij 'g' lub '/', aby wpisać adres URL, zapytanie lub :yt <fraza>. 'B' otwiera zakładki. 'q' kończy program."
+            t.content_empty_hint
         };
         vec![Line::from(hint)]
     };
@@ -493,35 +518,41 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &App, area: ratatui::layout::Re
 }
 
 fn format_status_bar_line(app: &App, max_width: usize) -> String {
+    let lang = app.language();
+    let t = i18n::strings(lang);
     let status = sanitize_inline(&app.status_message);
     let engine_badge = if app.js_mode() { "[JS]" } else { "[HTML]" };
-    let reader_badge = if app.reader_mode() { " [TREŚĆ]" } else { "" };
+    let reader_badge = if app.reader_mode() { t.badge_reader } else { "" };
     let images_badge = if app.images_supported() {
         if app.images_enabled() {
-            " [OBR]"
+            t.badge_img_on
         } else {
-            " [OBR OFF]"
+            t.badge_img_off
         }
     } else {
         ""
     };
-    let mouse_badge = if app.mouse_capture { "" } else { " [MYSZ OFF]" };
+    let mouse_badge = if app.mouse_capture {
+        ""
+    } else {
+        t.badge_mouse_off
+    };
     let loading_badge = if app.loading() { " [..]" } else { "" };
     let download_badge = match app.active_download_info() {
-        Some((_name, downloaded, Some(total))) => format!(
-            " [POB {}/{} | X anuluj]",
-            format_byte_size(downloaded),
-            format_byte_size(total)
+        Some((_name, downloaded, Some(total))) => i18n::fmt_download_badge(
+            lang,
+            &format_byte_size(downloaded),
+            Some(&format_byte_size(total)),
         ),
         Some((_name, downloaded, None)) => {
-            format!(" [POB {} | X anuluj]", format_byte_size(downloaded))
+            i18n::fmt_download_badge(lang, &format_byte_size(downloaded), None)
         }
         None => String::new(),
     };
     let left = format!(
         "{engine_badge}{reader_badge}{images_badge}{mouse_badge}{loading_badge}{download_badge} {status}"
     );
-    let right = " | ? pomoc | q wyjście";
+    let right = t.status_right;
 
     if max_width == 0 {
         return String::new();
@@ -633,10 +664,56 @@ mod tests {
             }
         }
 
-        let app = App::new(Arc::new(Dummy));
-        let line = format_status_bar_line(&app, 80);
-        assert!(line.width() <= 80, "status bar width {} > 80", line.width());
-        assert!(line.contains("? pomoc"));
-        assert!(line.contains("q wyjście"));
+        let mut app = App::new(Arc::new(Dummy));
+        let line_en = format_status_bar_line(&app, 80);
+        assert!(line_en.width() <= 80, "EN status bar width {} > 80", line_en.width());
+        assert!(line_en.contains("? help"));
+        assert!(line_en.contains("q quit"));
+
+        app.set_language(Language::Pl);
+        let line_pl = format_status_bar_line(&app, 80);
+        assert!(line_pl.width() <= 80, "PL status bar width {} > 80", line_pl.width());
+        assert!(line_pl.contains("? pomoc"));
+        assert!(line_pl.contains("q wyjście"));
+    }
+
+    #[test]
+    fn bar_titles_mention_delete_ctrl_u_and_fit_in_80_columns() {
+        for lang in [Language::En, Language::Pl] {
+            let t = i18n::strings(lang);
+            for title in [t.addr_title_normal, t.addr_title_editing, t.search_title] {
+                assert!(
+                    title.width() <= 78,
+                    "{lang:?} title too wide ({} > 78): {title}",
+                    title.width()
+                );
+                assert!(
+                    title.contains("Delete") && title.contains("Ctrl+U"),
+                    "{lang:?} title missing Delete/Ctrl+U: {title}"
+                );
+            }
+
+            assert!(
+                t.content_empty_hint.width() <= 78,
+                "{lang:?} empty hint too wide ({} > 78): {}",
+                t.content_empty_hint.width(),
+                t.content_empty_hint
+            );
+            let long_label = "Very long HTML input label that would otherwise clip key hints";
+            for is_pw in [false, true] {
+                for label in ["", "Search", long_label] {
+                    let title = format_field_bar_title(is_pw, label, lang, 78);
+                    assert!(
+                        title.width() <= 78,
+                        "{lang:?} field title too wide ({} > 78): {title}",
+                        title.width()
+                    );
+                    assert!(
+                        title.contains("Delete") && title.contains("Ctrl+U"),
+                        "{lang:?} field title missing Delete/Ctrl+U: {title}"
+                    );
+                }
+            }
+        }
     }
 }

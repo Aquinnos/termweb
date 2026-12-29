@@ -11,20 +11,22 @@ use ratatui_image::sliced::SlicedProtocol;
 use url::Url;
 
 use crate::engine::{
-    Block, Engine, EngineError, FieldKind, Form, FormMethod, JsAction, JsInteractionOutcome, Page,
-    Span, build_form_request,
+    Block, Engine, EngineError, Field, FieldKind, Form, FormEnctype, FormError, FormMethod,
+    JsAction, JsInteractionOutcome, Page, SelectOption, Span, build_form_request,
 };
-use crate::images::{ImageManager, VIEWPORT_MARGIN_LINES};
+use crate::i18n::{self, Language};
+use crate::images::{ImageManager, ImageMode, ImageToggleError, VIEWPORT_MARGIN_LINES};
 use crate::layout::{
     PageLayout, SearchMatch, Target, TargetKind, find_matches, layout_page_with_images,
 };
-use crate::media::{MediaError, MediaKind};
+use crate::media::{self, MediaError, MediaKind, TermEnv, VideoMode};
 use crate::net::{self, DownloadOffer, HttpClient, MAX_DOWNLOAD_BYTES, NetError};
 use crate::sanitize::sanitize_inline;
+use crate::settings::{self, SETTINGS_PAGE_URL, Settings, SettingsError};
 use crate::storage::{
     self, BOOKMARKS_PAGE_URL, Bookmark, HISTORY_PAGE_URL, HistoryRecord, StorageError,
 };
-use crate::youtube;
+use crate::youtube::{self, Video, YoutubeError};
 
 const MAX_HISTORY: usize = 50;
 const MAX_LINK_NUMBER_DIGITS: usize = 6;
@@ -63,7 +65,7 @@ pub struct ActiveDownload {
 }
 
 enum DownloadEvent {
-    ProbeReady(Result<DownloadOffer, String>),
+    ProbeReady(Result<DownloadOffer, NetError>),
     Progress {
         id: u64,
         downloaded: u64,
@@ -80,8 +82,15 @@ enum DownloadEvent {
     },
     Failed {
         id: u64,
-        error: String,
+        error: NetError,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub video_mode: Option<VideoMode>,
+    pub image_mode: Option<ImageMode>,
+    pub js_mode: bool,
 }
 
 /// Screen coordinates recorded during rendering for mouse click hit-testing.
@@ -121,6 +130,10 @@ pub struct TabSummary {
 
 enum LoadOutcome {
     Page(Page),
+    YoutubeResults {
+        query: String,
+        videos: Vec<Video>,
+    },
     JsUpdated {
         page: Page,
         was_submit: bool,
@@ -131,7 +144,8 @@ enum LoadOutcome {
         reason: String,
     },
     Download(DownloadOffer),
-    Error(String),
+    EngineError(EngineError),
+    YoutubeError(YoutubeError),
 }
 
 struct LoadResult {
@@ -155,6 +169,7 @@ struct CachedLayout {
     width: usize,
     reader_mode: bool,
     image_layout_gen: u64,
+    language: Language,
     layout: PageLayout,
 }
 
@@ -344,6 +359,7 @@ impl Tab {
         &mut self,
         width: usize,
         image_layout_gen: u64,
+        language: Language,
         image_manager: &ImageManager,
     ) -> Option<&PageLayout> {
         let effective_width = width.max(1);
@@ -356,18 +372,21 @@ impl Tab {
                 && c.width == effective_width
                 && c.reader_mode == reader_mode
                 && c.image_layout_gen == image_layout_gen
+                && c.language == language
         });
 
         if !cache_hit {
             let max_cols = effective_width.min(u16::MAX as usize) as u16;
-            let layout = layout_page_with_images(current_page, effective_width, reader_mode, |url| {
-                image_manager.cell_size_for(url, max_cols)
-            });
+            let layout =
+                layout_page_with_images(current_page, effective_width, reader_mode, language, |url| {
+                    image_manager.cell_size_for(url, max_cols)
+                });
             self.cached_layout = Some(CachedLayout {
                 page_id,
                 width: effective_width,
                 reader_mode,
                 image_layout_gen,
+                language,
                 layout,
             });
         }
@@ -405,6 +424,12 @@ pub struct App {
     next_request_id: u64,
     next_tab_id: u64,
     default_js_mode: bool,
+    language: Language,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
+    settings_corrupted: Option<SettingsError>,
+    cli_overrides: CliOverrides,
+    term_env: TermEnv,
 
     tabs: Vec<Tab>,
     active_tab: usize,
@@ -412,7 +437,7 @@ pub struct App {
     bookmarks_cache: Vec<Bookmark>,
     history_path: Option<PathBuf>,
     history_entries: Vec<HistoryRecord>,
-    history_corrupted: Option<String>,
+    history_corrupted: Option<StorageError>,
 
     http_client: Option<Arc<HttpClient>>,
     download_dir: Option<PathBuf>,
@@ -469,6 +494,20 @@ impl App {
             next_request_id: 0,
             next_tab_id: 2,
             default_js_mode: js_mode,
+            language: Language::En,
+            settings: Settings::default(),
+            settings_path: None,
+            settings_corrupted: None,
+            cli_overrides: CliOverrides::default(),
+            term_env: TermEnv {
+                term: None,
+                term_program: None,
+                colorterm: None,
+                kitty_window_id: false,
+                ssh: false,
+                display: false,
+                wayland: false,
+            },
             tabs: vec![Tab::new(1, js_mode)],
             active_tab: 0,
             bookmarks_path,
@@ -496,14 +535,87 @@ impl App {
             field_edit: None,
             viewport_height: 1,
             link_number_buf: String::new(),
-            status_message:
-                "Gotowy. Wciśnij 'g' lub '/', aby wpisać adres, zapytanie lub :yt <fraza>."
-                    .to_string(),
+            status_message: i18n::strings(Language::En).status_ready.to_string(),
             should_quit: false,
             mouse_capture: true,
             hit_map: UiHitMap::default(),
             pending_play: None,
             startup_warning: None,
+        }
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    pub fn set_language(&mut self, lang: Language) {
+        self.language = lang;
+        self.settings.language = lang;
+        for tab in &mut self.tabs {
+            tab.invalidate_layout();
+        }
+        self.refresh_internal_pages_for_language();
+    }
+
+    pub fn configure_settings(
+        &mut self,
+        settings: Settings,
+        path: Option<PathBuf>,
+        corrupted: Option<SettingsError>,
+        cli_overrides: CliOverrides,
+        term_env: TermEnv,
+    ) {
+        self.language = settings.language;
+        self.mouse_capture = settings.mouse_capture;
+        self.default_js_mode = cli_overrides.js_mode || settings.default_js_mode;
+        self.settings = settings;
+        self.settings_path = path;
+        self.cli_overrides = cli_overrides;
+        self.term_env = term_env;
+        if self.startup_warning.is_none() {
+            self.status_message = i18n::strings(self.language).status_ready.to_string();
+        }
+        if let Some(err) = corrupted {
+            let t = i18n::strings(self.language);
+            let msg = format!("{}: {}", t.err_settings_prefix, err.localized(self.language));
+            self.settings_corrupted = Some(err);
+            self.set_startup_warning(msg);
+        } else {
+            self.settings_corrupted = None;
+        }
+    }
+
+    pub fn effective_video_mode(&self) -> VideoMode {
+        media::detect_mode(
+            self.cli_overrides.video_mode.or(self.settings.video_mode),
+            &self.term_env,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    fn refresh_internal_pages_for_language(&mut self) {
+        let lang = self.language;
+        let bookmarks_cache = self.bookmarks_cache.clone();
+        let history_entries = self.history_entries.clone();
+        let settings_page = self.build_settings_page();
+        for tab in &mut self.tabs {
+            let url = tab.current_page().map(|p| p.url.as_str().to_owned());
+            let new_page = match url.as_deref() {
+                Some(HELP_PAGE_URL) => Some(build_help_page(lang)),
+                Some(BOOKMARKS_PAGE_URL) => Some(storage::build_bookmarks_page(&bookmarks_cache, lang)),
+                Some(HISTORY_PAGE_URL) => Some(storage::build_history_page(&history_entries, lang)),
+                Some(SETTINGS_PAGE_URL) => Some(settings_page.clone()),
+                _ => None,
+            };
+            if let Some(page) = new_page {
+                let prev_selected = tab.selected_target;
+                tab.replace_current_page_preserving_scroll(page);
+                tab.selected_target = prev_selected;
+            }
         }
     }
 
@@ -515,8 +627,9 @@ impl App {
             match storage::load_history(p) {
                 Ok(entries) => self.history_entries = entries,
                 Err(err) => {
-                    let msg = format!("Błąd historii: {}", sanitize_inline(&err.to_string()));
-                    self.history_corrupted = Some(err.to_string());
+                    let t = i18n::strings(self.language);
+                    let msg = format!("{}: {}", t.err_history_prefix, err.localized(self.language));
+                    self.history_corrupted = Some(err);
                     self.set_startup_warning(msg);
                 }
             }
@@ -552,18 +665,22 @@ impl App {
     }
 
     pub fn toggle_images(&mut self) {
+        let t = i18n::strings(self.language);
         match self.image_manager.toggle() {
             Ok(true) => {
                 self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
-                self.status_message = "Obrazki w treści: włączone ('i' wyłącza).".to_string();
+                self.status_message = t.status_images_on.to_string();
             }
             Ok(false) => {
                 self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
                 self.needs_graphics_clear = true;
-                self.status_message = "Obrazki w treści: wyłączone ('i' włącza).".to_string();
+                self.status_message = t.status_images_off.to_string();
             }
-            Err(msg) => {
-                self.status_message = msg.to_string();
+            Err(ImageToggleError::DisabledByFlag) => {
+                self.status_message = t.status_images_disabled_by_flag.to_string();
+            }
+            Err(ImageToggleError::NotSupported) => {
+                self.status_message = t.status_images_unsupported.to_string();
             }
         }
     }
@@ -673,6 +790,7 @@ impl App {
     }
 
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
+        let fallback = i18n::strings(self.language).new_tab_title;
         self.tabs
             .iter()
             .enumerate()
@@ -681,7 +799,7 @@ impl App {
                     .current_page()
                     .map(|p| sanitize_inline(&p.title))
                     .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "Nowa karta".to_owned());
+                    .unwrap_or_else(|| fallback.to_owned());
                 TabSummary {
                     title,
                     active: idx == self.active_tab,
@@ -741,8 +859,9 @@ impl App {
     /// Computes or returns the cached layout for the active tab's `(page_id, width)` pair.
     pub fn ensure_layout(&mut self, width: usize) -> Option<&PageLayout> {
         let layout_gen = self.image_layout_gen;
+        let lang = self.language;
         let idx = self.active_tab;
-        self.tabs[idx].ensure_layout(width, layout_gen, &self.image_manager)
+        self.tabs[idx].ensure_layout(width, layout_gen, lang, &self.image_manager)
     }
 
     pub fn open_url(&mut self, url: Url) {
@@ -771,7 +890,7 @@ impl App {
         };
 
         self.link_number_buf.clear();
-        self.status_message = format!("Ładowanie: {display_url}");
+        self.status_message = i18n::fmt_loading(self.language, &display_url);
 
         let engine = if use_js {
             Arc::clone(&self.js_engine)
@@ -785,7 +904,7 @@ impl App {
                 Err(EngineError::Net(NetError::DownloadRequired(offer))) => {
                     LoadOutcome::Download(*offer)
                 }
-                Err(err) => LoadOutcome::Error(err.to_string()),
+                Err(err) => LoadOutcome::EngineError(err),
             };
             let _ = tx.send(LoadResult {
                 tab_id,
@@ -815,16 +934,18 @@ impl App {
         if let Some(url) = reload_url {
             self.start_load_inner(url, true);
         } else if was_post {
+            let t = i18n::strings(self.language);
             self.status_message = if self.js_mode() {
-                "Przełączono silnik na Firefox (JS). Wynik POST nie jest ponawiany.".to_string()
+                t.status_js_on_post.to_string()
             } else {
-                "Przełączono silnik na statyczny HTML. Wynik POST nie jest ponawiany.".to_string()
+                t.status_js_off_post.to_string()
             };
         } else {
+            let t = i18n::strings(self.language);
             self.status_message = if self.js_mode() {
-                "Przełączono silnik na Firefox (JS).".to_string()
+                t.status_js_on.to_string()
             } else {
-                "Przełączono silnik na statyczny HTML.".to_string()
+                t.status_js_off.to_string()
             };
         }
     }
@@ -832,7 +953,7 @@ impl App {
     pub fn start_youtube_search(&mut self, query: String) {
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
-            self.status_message = "Błąd: Podaj frazę po :yt (np. :yt rust)".to_string();
+            self.status_message = i18n::strings(self.language).status_yt_empty.to_string();
             return;
         }
 
@@ -849,15 +970,16 @@ impl App {
         };
 
         self.link_number_buf.clear();
-        self.status_message = format!("Szukanie na YouTube: {clean_query}");
+        self.status_message = i18n::fmt_yt_searching(self.language, &clean_query);
 
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let outcome = match youtube::search(&trimmed)
-                .map(|videos| youtube::build_results_page(&trimmed, &videos))
-            {
-                Ok(page) => LoadOutcome::Page(page),
-                Err(err) => LoadOutcome::Error(err.to_string()),
+            let outcome = match youtube::search(&trimmed) {
+                Ok(videos) => LoadOutcome::YoutubeResults {
+                    query: trimmed,
+                    videos,
+                },
+                Err(err) => LoadOutcome::YoutubeError(err),
             };
             let _ = tx.send(LoadResult {
                 tab_id,
@@ -878,12 +1000,14 @@ impl App {
         if self.images_enabled() && !self.images_is_kitty() {
             self.needs_graphics_clear = true;
         }
-        self.status_message = format!("Nowa karta ({}/{})", self.active_tab + 1, self.tabs.len());
+        self.status_message = i18n::fmt_new_tab(self.language, self.active_tab + 1, self.tabs.len());
     }
 
     pub fn close_tab(&mut self) {
         if self.tabs.len() <= 1 {
-            self.status_message = "Nie można zamknąć ostatniej karty.".to_string();
+            self.status_message = i18n::strings(self.language)
+                .status_cannot_close_last_tab
+                .to_string();
             return;
         }
         let closed = self.tabs.remove(self.active_tab);
@@ -899,7 +1023,8 @@ impl App {
         if self.images_enabled() && !self.images_is_kitty() {
             self.needs_graphics_clear = true;
         }
-        self.status_message = format!("Zamknięto kartę ({}/{})", self.active_tab + 1, self.tabs.len());
+        self.status_message =
+            i18n::fmt_closed_tab(self.language, self.active_tab + 1, self.tabs.len());
     }
 
     pub fn prev_tab(&mut self) {
@@ -915,7 +1040,8 @@ impl App {
         if self.images_enabled() && !self.images_is_kitty() {
             self.needs_graphics_clear = true;
         }
-        self.status_message = format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
+        self.status_message =
+            i18n::fmt_switched_tab(self.language, self.active_tab + 1, self.tabs.len());
     }
 
     pub fn next_tab(&mut self) {
@@ -927,33 +1053,41 @@ impl App {
         if self.images_enabled() && !self.images_is_kitty() {
             self.needs_graphics_clear = true;
         }
-        self.status_message = format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
+        self.status_message =
+            i18n::fmt_switched_tab(self.language, self.active_tab + 1, self.tabs.len());
     }
 
     pub fn add_bookmark(&mut self) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         let Some(page) = self.current_page().cloned() else {
-            self.status_message = "Brak otwartej strony do dodania do zakładek.".to_string();
+            self.status_message = t.status_no_page_to_bookmark.to_string();
             return;
         };
         if !matches!(page.url.scheme(), "http" | "https") {
-            self.status_message = "Tej strony nie można dodać do zakładek.".to_string();
+            self.status_message = t.status_cannot_bookmark_page.to_string();
             return;
         }
         let Some(path) = self.bookmarks_path.clone() else {
-            self.status_message = format!("Błąd zakładek: {}", StorageError::NoDataDir);
+            self.status_message = format!(
+                "{}: {}",
+                t.err_bookmarks_prefix,
+                StorageError::NoDataDir.localized(lang)
+            );
             return;
         };
 
         let mut bookmarks = match storage::load_bookmarks(&path) {
             Ok(list) => list,
             Err(err) => {
-                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+                self.status_message =
+                    format!("{}: {}", t.err_bookmarks_prefix, err.localized(lang));
                 return;
             }
         };
 
         if bookmarks.iter().any(|b| b.url == page.url) {
-            self.status_message = "Strona jest już w zakładkach.".to_string();
+            self.status_message = t.status_already_bookmarked.to_string();
             return;
         }
 
@@ -971,30 +1105,38 @@ impl App {
         match storage::save_bookmarks(&path, &bookmarks) {
             Ok(()) => {
                 self.bookmarks_cache = bookmarks;
-                self.status_message = format!("Dodano do zakładek: {clean_title}");
+                self.status_message = i18n::fmt_bookmark_added(lang, &clean_title);
             }
             Err(err) => {
-                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+                self.status_message =
+                    format!("{}: {}", t.err_bookmarks_prefix, err.localized(lang));
             }
         }
     }
 
     pub fn open_bookmarks(&mut self) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         let Some(path) = self.bookmarks_path.clone() else {
-            self.status_message = format!("Błąd zakładek: {}", StorageError::NoDataDir);
+            self.status_message = format!(
+                "{}: {}",
+                t.err_bookmarks_prefix,
+                StorageError::NoDataDir.localized(lang)
+            );
             return;
         };
 
         let bookmarks = match storage::load_bookmarks(&path) {
             Ok(list) => list,
             Err(err) => {
-                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+                self.status_message =
+                    format!("{}: {}", t.err_bookmarks_prefix, err.localized(lang));
                 return;
             }
         };
         self.bookmarks_cache = bookmarks.clone();
 
-        let page = storage::build_bookmarks_page(&bookmarks);
+        let page = storage::build_bookmarks_page(&bookmarks, lang);
         let already_on_bookmarks = self
             .current_page()
             .is_some_and(|p| p.url.as_str() == BOOKMARKS_PAGE_URL);
@@ -1010,7 +1152,7 @@ impl App {
             }
         }
         self.link_number_buf.clear();
-        self.status_message = format!("Zakładki ({})", bookmarks.len());
+        self.status_message = i18n::fmt_bookmarks_count(lang, bookmarks.len());
     }
 
     fn delete_selected_bookmark(&mut self) {
@@ -1020,11 +1162,13 @@ impl App {
         if !is_bookmarks_page {
             return;
         }
+        let lang = self.language;
+        let t = i18n::strings(lang);
 
         let target = if !self.link_number_buf.is_empty() {
             let raw = std::mem::take(&mut self.link_number_buf);
             let Ok(number) = raw.parse::<usize>() else {
-                self.status_message = format!("Nieprawidłowy numer zakładki: {raw}");
+                self.status_message = i18n::fmt_invalid_bookmark_num(lang, &raw);
                 return;
             };
             self.tab()
@@ -1043,53 +1187,63 @@ impl App {
         };
 
         let Some(target) = target else {
-            self.status_message =
-                "Zaznacz zakładkę (Tab lub wpisz numer) i wciśnij 'd', aby ją usunąć.".to_string();
+            self.status_message = t.status_select_bookmark_to_delete.to_string();
             return;
         };
 
         let Some(path) = self.bookmarks_path.clone() else {
-            self.status_message = format!("Błąd zakładek: {}", StorageError::NoDataDir);
+            self.status_message = format!(
+                "{}: {}",
+                t.err_bookmarks_prefix,
+                StorageError::NoDataDir.localized(lang)
+            );
             return;
         };
 
         let mut bookmarks = match storage::load_bookmarks(&path) {
             Ok(list) => list,
             Err(err) => {
-                self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+                self.status_message =
+                    format!("{}: {}", t.err_bookmarks_prefix, err.localized(lang));
                 return;
             }
         };
 
         let Some(pos) = bookmarks.iter().position(|b| b.url == target.url) else {
-            self.status_message = "Nie znaleziono tej zakładki w pliku.".to_string();
+            self.status_message = t.status_bookmark_not_found.to_string();
             return;
         };
         let removed = bookmarks.remove(pos);
 
         if let Err(err) = storage::save_bookmarks(&path, &bookmarks) {
-            self.status_message = format!("Błąd zakładek: {}", sanitize_inline(&err.to_string()));
+            self.status_message = format!("{}: {}", t.err_bookmarks_prefix, err.localized(lang));
             return;
         }
         self.bookmarks_cache = bookmarks.clone();
 
-        let refreshed = storage::build_bookmarks_page(&bookmarks);
+        let refreshed = storage::build_bookmarks_page(&bookmarks, lang);
         self.tab_mut().replace_current_page(refreshed);
         self.link_number_buf.clear();
-        self.status_message = format!("Usunięto zakładkę: {}", sanitize_inline(&removed.title));
+        self.status_message = i18n::fmt_bookmark_deleted(lang, &sanitize_inline(&removed.title));
     }
 
     pub fn open_history(&mut self) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         if let Some(ref err) = self.history_corrupted {
-            self.status_message = format!("Błąd historii: {}", sanitize_inline(err));
+            self.status_message = format!("{}: {}", t.err_history_prefix, err.localized(lang));
             return;
         }
         if self.history_path.is_none() {
-            self.status_message = format!("Błąd historii: {}", StorageError::NoDataDir);
+            self.status_message = format!(
+                "{}: {}",
+                t.err_history_prefix,
+                StorageError::NoDataDir.localized(lang)
+            );
             return;
         }
 
-        let page = storage::build_history_page(&self.history_entries);
+        let page = storage::build_history_page(&self.history_entries, lang);
         let already_on_history = self
             .current_page()
             .is_some_and(|p| p.url.as_str() == HISTORY_PAGE_URL);
@@ -1105,7 +1259,7 @@ impl App {
             }
         }
         self.link_number_buf.clear();
-        self.status_message = format!("Historia ({})", self.history_entries.len());
+        self.status_message = i18n::fmt_history_count(lang, self.history_entries.len());
     }
 
     fn request_clear_history(&mut self) {
@@ -1115,33 +1269,41 @@ impl App {
         if !is_history_page {
             return;
         }
+        let lang = self.language;
+        let t = i18n::strings(lang);
         if let Some(ref err) = self.history_corrupted {
-            self.status_message = format!("Błąd historii: {}", sanitize_inline(err));
+            self.status_message = format!("{}: {}", t.err_history_prefix, err.localized(lang));
             return;
         }
         if self.history_entries.is_empty() {
-            self.status_message = "Historia jest już pusta.".to_string();
+            self.status_message = t.status_history_already_empty.to_string();
             return;
         }
 
         self.pending_confirm = Some(ConfirmAction::ClearHistory);
         self.mode = Mode::Confirming;
         self.link_number_buf.clear();
-        self.status_message = "Wyczyścić całą historię? [t/n]".to_string();
+        self.status_message = t.status_confirm_clear_history.to_string();
     }
 
     fn clear_history_confirmed(&mut self) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         if let Some(ref err) = self.history_corrupted {
-            self.status_message = format!("Błąd historii: {}", sanitize_inline(err));
+            self.status_message = format!("{}: {}", t.err_history_prefix, err.localized(lang));
             return;
         }
         let Some(ref path) = self.history_path else {
-            self.status_message = format!("Błąd historii: {}", StorageError::NoDataDir);
+            self.status_message = format!(
+                "{}: {}",
+                t.err_history_prefix,
+                StorageError::NoDataDir.localized(lang)
+            );
             return;
         };
 
         if let Err(err) = storage::save_history(path, &[]) {
-            self.status_message = format!("Błąd historii: {}", sanitize_inline(&err.to_string()));
+            self.status_message = format!("{}: {}", t.err_history_prefix, err.localized(lang));
             return;
         }
 
@@ -1150,10 +1312,10 @@ impl App {
             .current_page()
             .is_some_and(|p| p.url.as_str() == HISTORY_PAGE_URL)
         {
-            let refreshed = storage::build_history_page(&self.history_entries);
+            let refreshed = storage::build_history_page(&self.history_entries, lang);
             self.tab_mut().replace_current_page(refreshed);
         }
-        self.status_message = "Wyczyszczono historię.".to_string();
+        self.status_message = t.status_history_cleared.to_string();
     }
 
     fn record_persistent_history(&mut self, url: &Url, title: &str) -> Option<String> {
@@ -1166,43 +1328,50 @@ impl App {
         if let Some(ref path) = self.history_path
             && let Err(err) = storage::save_history(path, &self.history_entries)
         {
+            let lang = self.language;
+            let t = i18n::strings(lang);
             return Some(format!(
-                "Błąd zapisu historii: {}",
-                sanitize_inline(&err.to_string())
+                "{}: {}",
+                t.err_history_save_prefix,
+                err.localized(lang)
             ));
         }
         None
     }
 
     fn prompt_download(&mut self, offer: DownloadOffer) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         if !matches!(offer.url.scheme(), "http" | "https") {
             self.status_message = format!(
-                "Błąd pobierania: {}",
-                NetError::UnsupportedScheme(offer.url.scheme().to_string())
+                "{}: {}",
+                t.err_download_prefix,
+                NetError::UnsupportedScheme(offer.url.scheme().to_string()).localized(lang)
             );
             return;
         }
         if self.active_download.is_some() {
-            self.status_message =
-                "Trwa już inne pobieranie (wciśnij 'X', aby je anulować).".to_string();
+            self.status_message = t.status_download_already_active.to_string();
             return;
         }
         let size_str = offer
             .content_length
             .map(net::format_byte_size)
-            .unwrap_or_else(|| "nieznany rozmiar".to_string());
+            .unwrap_or_else(|| t.status_unknown_size.to_string());
         let name = sanitize_inline(&offer.filename);
-        self.status_message = format!("Pobrać „{name}” ({size_str})? [t/n]");
+        self.status_message = i18n::fmt_confirm_download(lang, &name, &size_str);
         self.pending_confirm = Some(ConfirmAction::Download(offer));
         self.mode = Mode::Confirming;
         self.link_number_buf.clear();
     }
 
     fn download_selected_target(&mut self) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         let target = if !self.link_number_buf.is_empty() {
             let raw = std::mem::take(&mut self.link_number_buf);
             let Ok(number) = raw.parse::<usize>() else {
-                self.status_message = format!("Nieprawidłowy numer linku: {raw}");
+                self.status_message = i18n::fmt_invalid_link_num(lang, &raw);
                 return;
             };
             self.tab()
@@ -1221,58 +1390,57 @@ impl App {
         };
 
         let Some(target) = target else {
-            self.status_message =
-                "Zaznacz link (Tab lub wpisz numer) i wciśnij 'D', aby go pobrać.".to_string();
+            self.status_message = t.status_select_link_to_download.to_string();
             return;
         };
 
         if matches!(target.kind, TargetKind::Field { .. } | TargetKind::Clickable) {
-            self.status_message = "Nie można pobrać tego elementu.".to_string();
+            self.status_message = t.status_cannot_download_element.to_string();
             return;
         }
 
         if !matches!(target.url.scheme(), "http" | "https") {
             self.status_message = format!(
-                "Błąd pobierania: {}",
-                NetError::UnsupportedScheme(target.url.scheme().to_string())
+                "{}: {}",
+                t.err_download_prefix,
+                NetError::UnsupportedScheme(target.url.scheme().to_string()).localized(lang)
             );
             return;
         }
 
         if self.active_download.is_some() {
-            self.status_message =
-                "Trwa już inne pobieranie (wciśnij 'X', aby je anulować).".to_string();
+            self.status_message = t.status_download_already_active.to_string();
             return;
         }
 
         let Some(client) = self.http_client.as_ref().map(Arc::clone) else {
-            self.status_message = "Błąd pobierania: brak klienta HTTP.".to_string();
+            self.status_message = t.status_no_http_client.to_string();
             return;
         };
 
         let url = target.url;
-        self.status_message = format!(
-            "Sprawdzanie pliku do pobrania: {}",
-            sanitize_inline(url.as_str())
-        );
+        self.status_message = i18n::fmt_probing_download(lang, &sanitize_inline(url.as_str()));
 
         let tx = self.download_tx.clone();
         thread::spawn(move || {
-            let res = client.probe_download(&url).map_err(|e| e.to_string());
+            let res = client.probe_download(&url);
             let _ = tx.send(DownloadEvent::ProbeReady(res));
         });
     }
 
     fn start_download(&mut self, offer: DownloadOffer) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         if !matches!(offer.url.scheme(), "http" | "https") {
             self.status_message = format!(
-                "Błąd pobierania: {}",
-                NetError::UnsupportedScheme(offer.url.scheme().to_string())
+                "{}: {}",
+                t.err_download_prefix,
+                NetError::UnsupportedScheme(offer.url.scheme().to_string()).localized(lang)
             );
             return;
         }
         let Some(client) = self.http_client.as_ref().map(Arc::clone) else {
-            self.status_message = "Błąd pobierania: brak klienta HTTP.".to_string();
+            self.status_message = t.status_no_http_client.to_string();
             return;
         };
         let dir = match self.download_dir.clone() {
@@ -1281,7 +1449,7 @@ impl App {
                 Ok(d) => d,
                 Err(err) => {
                     self.status_message =
-                        format!("Błąd pobierania: {}", sanitize_inline(&err.to_string()));
+                        format!("{}: {}", t.err_download_prefix, err.localized(lang));
                     return;
                 }
             },
@@ -1299,7 +1467,7 @@ impl App {
             total: offer.content_length,
             cancel: Arc::clone(&cancel),
         });
-        self.status_message = format!("Pobieranie „{clean_name}” (wciśnij 'X', aby anulować)...");
+        self.status_message = i18n::fmt_downloading(lang, &clean_name);
 
         let tx = self.download_tx.clone();
         thread::spawn(move || {
@@ -1324,10 +1492,7 @@ impl App {
                     id,
                     filename: offer.filename,
                 },
-                Err(err) => DownloadEvent::Failed {
-                    id,
-                    error: err.to_string(),
-                },
+                Err(err) => DownloadEvent::Failed { id, error: err },
             };
             let _ = tx.send(ev);
         });
@@ -1336,12 +1501,12 @@ impl App {
     fn cancel_active_download(&mut self) {
         if let Some(ref dl) = self.active_download {
             dl.cancel.store(true, Ordering::Relaxed);
-            self.status_message = format!(
-                "Anulowanie pobierania: {}...",
-                sanitize_inline(&dl.filename)
-            );
+            self.status_message =
+                i18n::fmt_cancelling_download(self.language, &sanitize_inline(&dl.filename));
         } else {
-            self.status_message = "Brak aktywnego pobierania.".to_string();
+            self.status_message = i18n::strings(self.language)
+                .status_no_active_download
+                .to_string();
         }
     }
 
@@ -1414,7 +1579,7 @@ impl App {
 
     fn request_play(&mut self, url: Url, kind: MediaKind) {
         self.link_number_buf.clear();
-        self.status_message = format!("Odtwarzanie: {}", sanitize_inline(url.as_str()));
+        self.status_message = i18n::fmt_playing(self.language, &sanitize_inline(url.as_str()));
         self.pending_play = Some(PendingPlay { url, kind });
     }
 
@@ -1423,16 +1588,15 @@ impl App {
     }
 
     pub fn finish_play(&mut self, url: &Url, result: Result<(), MediaError>) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         match result {
             Ok(()) => {
-                self.status_message = format!(
-                    "Zakończono odtwarzanie: {}",
-                    sanitize_inline(url.as_str())
-                );
+                self.status_message =
+                    i18n::fmt_play_finished(lang, &sanitize_inline(url.as_str()));
             }
             Err(err) => {
-                self.status_message =
-                    format!("Błąd odtwarzania: {}", sanitize_inline(&err.to_string()));
+                self.status_message = format!("{}: {}", t.err_play_prefix, err.localized(lang));
             }
         }
     }
@@ -1445,12 +1609,10 @@ impl App {
             TargetKind::Field { form, field } => self.activate_field(form, field),
             TargetKind::Clickable => {
                 if let Some(dom_id) = target.dom_id.clone() {
-                    self.start_js_interaction(
-                        JsAction::Click { dom_id },
-                        "Klikanie elementu...".to_string(),
-                        false,
-                        false,
-                    );
+                    let status = i18n::strings(self.language)
+                        .status_clicking_element
+                        .to_string();
+                    self.start_js_interaction(JsAction::Click { dom_id }, status, false, false);
                 }
             }
         }
@@ -1464,7 +1626,9 @@ impl App {
         had_password: bool,
     ) {
         let Some(snapshot_id) = self.tab().current_page().and_then(|p| p.snapshot_id) else {
-            self.status_message = "Brak aktywnej strony JS — przeładuj stronę.".to_string();
+            self.status_message = i18n::strings(self.language)
+                .status_no_active_js_page
+                .to_string();
             return;
         };
 
@@ -1492,7 +1656,7 @@ impl App {
                 Ok(JsInteractionOutcome::Stale { page, reason }) => {
                     LoadOutcome::JsStale { page, reason }
                 }
-                Err(err) => LoadOutcome::Error(err.to_string()),
+                Err(err) => LoadOutcome::EngineError(err),
             };
             let _ = tx.send(LoadResult {
                 tab_id,
@@ -1504,7 +1668,386 @@ impl App {
         });
     }
 
+    fn is_on_settings_page(&self) -> bool {
+        self.current_page()
+            .is_some_and(|p| p.url.as_str() == SETTINGS_PAGE_URL)
+    }
+
+    pub fn open_settings(&mut self) {
+        let page = self.build_settings_page();
+        let already_on_settings = self.is_on_settings_page();
+        {
+            let tab = self.tab_mut();
+            tab.active_request_id = None;
+            tab.loading = false;
+            if already_on_settings {
+                tab.replace_current_page(page);
+            } else {
+                tab.push_history_page(page);
+            }
+        }
+        self.link_number_buf.clear();
+        self.status_message = i18n::strings(self.language).status_settings_hint.to_string();
+    }
+
+    fn build_settings_page(&self) -> Page {
+        let lang = self.language;
+        let t = i18n::strings(lang);
+        let url = Url::parse(SETTINGS_PAGE_URL).expect("valid static settings URL");
+
+        let mut blocks = Vec::new();
+        blocks.push(Block::Heading {
+            level: 1,
+            spans: vec![Span::Text(t.settings_heading.to_owned())],
+        });
+        blocks.push(Block::Paragraph(vec![Span::Text(
+            t.settings_hint.to_owned(),
+        )]));
+
+        if let Some(ref err) = self.settings_corrupted {
+            blocks.push(Block::Paragraph(vec![Span::Text(format!(
+                "{} ({})",
+                t.settings_corrupted_note,
+                err.localized(lang)
+            ))]));
+        }
+
+        if std::env::var_os(net::SEARCH_ENV_VAR).is_some() {
+            blocks.push(Block::Paragraph(vec![Span::Text(
+                t.settings_search_env_note.to_owned(),
+            )]));
+        }
+
+        if self.cli_overrides.video_mode.is_some()
+            || self.cli_overrides.image_mode.is_some()
+            || self.cli_overrides.js_mode
+        {
+            blocks.push(Block::Paragraph(vec![Span::Text(
+                t.settings_cli_override_note.to_owned(),
+            )]));
+        }
+
+        let lang_options: Vec<SelectOption> = Language::all()
+            .iter()
+            .map(|l| SelectOption {
+                value: l.code().to_owned(),
+                label: l.display_name().to_owned(),
+            })
+            .collect();
+
+        let image_options: Vec<SelectOption> = ImageMode::all()
+            .iter()
+            .map(|m| SelectOption {
+                value: m.as_str().to_owned(),
+                label: m.as_str().to_owned(),
+            })
+            .collect();
+
+        let mut video_options = vec![SelectOption {
+            value: "auto".to_owned(),
+            label: t.settings_auto.to_owned(),
+        }];
+        for mode in VideoMode::all() {
+            video_options.push(SelectOption {
+                value: mode.as_str().to_owned(),
+                label: mode.as_str().to_owned(),
+            });
+        }
+
+        let fields = vec![
+            Field {
+                name: "language".to_owned(),
+                label: t.settings_label_language.to_owned(),
+                value: self.settings.language.code().to_owned(),
+                kind: FieldKind::Select {
+                    options: lang_options,
+                },
+                disabled: false,
+                dom_id: None,
+                password_len: None,
+            },
+            Field {
+                name: "search_template".to_owned(),
+                label: t.settings_label_search.to_owned(),
+                value: self.settings.search_template.clone(),
+                kind: FieldKind::Text,
+                disabled: false,
+                dom_id: None,
+                password_len: None,
+            },
+            Field {
+                name: "image_mode".to_owned(),
+                label: t.settings_label_images.to_owned(),
+                value: self.settings.image_mode.as_str().to_owned(),
+                kind: FieldKind::Select {
+                    options: image_options,
+                },
+                disabled: false,
+                dom_id: None,
+                password_len: None,
+            },
+            Field {
+                name: "mouse_capture".to_owned(),
+                label: t.settings_label_mouse.to_owned(),
+                value: "on".to_owned(),
+                kind: FieldKind::Checkbox {
+                    checked: self.settings.mouse_capture,
+                },
+                disabled: false,
+                dom_id: None,
+                password_len: None,
+            },
+            Field {
+                name: "default_js_mode".to_owned(),
+                label: t.settings_label_js.to_owned(),
+                value: "on".to_owned(),
+                kind: FieldKind::Checkbox {
+                    checked: self.settings.default_js_mode,
+                },
+                disabled: false,
+                dom_id: None,
+                password_len: None,
+            },
+            Field {
+                name: "video_mode".to_owned(),
+                label: t.settings_label_video.to_owned(),
+                value: self
+                    .settings
+                    .video_mode
+                    .map_or("auto", VideoMode::as_str)
+                    .to_owned(),
+                kind: FieldKind::Select {
+                    options: video_options,
+                },
+                disabled: false,
+                dom_id: None,
+                password_len: None,
+            },
+        ];
+
+        for field_idx in 0..fields.len() {
+            blocks.push(Block::Field {
+                form: 0,
+                field: field_idx,
+            });
+        }
+
+        let form = Form {
+            method: FormMethod::Get,
+            action: url.clone(),
+            enctype: FormEnctype::UrlEncoded,
+            fields,
+            is_implicit: true,
+        };
+
+        Page {
+            url,
+            title: t.settings_title.to_owned(),
+            blocks,
+            reader_blocks: None,
+            forms: vec![form],
+            snapshot_id: None,
+        }
+    }
+
+    fn persist_settings_change(&mut self, next: Settings) -> Result<(), String> {
+        let lang = next.language;
+        let t = i18n::strings(self.language);
+        if let Some(ref err) = self.settings_corrupted {
+            return Err(format!(
+                "{}: {}",
+                t.err_settings_prefix,
+                err.localized(self.language)
+            ));
+        }
+        if let Some(ref path) = self.settings_path
+            && let Err(err) = settings::save_settings(path, &next)
+        {
+            return Err(format!(
+                "{}: {}",
+                t.err_settings_prefix,
+                err.localized(lang)
+            ));
+        }
+        self.settings = next;
+        Ok(())
+    }
+
+    fn refresh_settings_page_preserving_selection(&mut self) {
+        if !self.is_on_settings_page() {
+            return;
+        }
+        let prev_selected = self.tab().selected_target;
+        let page = self.build_settings_page();
+        self.tab_mut().replace_current_page_preserving_scroll(page);
+        self.tab_mut().selected_target = prev_selected;
+    }
+
+    fn activate_settings_field(&mut self, field_idx: usize) {
+        match field_idx {
+            0 => {
+                // Language: cycle immediately without restart.
+                let all = Language::all();
+                let cur = all
+                    .iter()
+                    .position(|&l| l == self.settings.language)
+                    .unwrap_or(0);
+                let next_lang = all[(cur + 1) % all.len()];
+                let mut next = self.settings.clone();
+                next.language = next_lang;
+                match self.persist_settings_change(next) {
+                    Ok(()) => {
+                        self.set_language(next_lang);
+                        self.status_message =
+                            i18n::strings(next_lang).settings_saved.to_string();
+                    }
+                    Err(msg) => {
+                        self.status_message = msg;
+                    }
+                }
+            }
+            1 => {
+                // Search engine template: open text field editor.
+                let t = i18n::strings(self.language);
+                let current = self.settings.search_template.clone();
+                let cursor = current.chars().count();
+                self.field_edit = Some(FieldEdit {
+                    form: 0,
+                    field: 1,
+                    label: t.settings_label_search.to_owned(),
+                    value: current,
+                    cursor,
+                    is_password: false,
+                });
+                self.mode = Mode::EditingField;
+                self.link_number_buf.clear();
+                self.status_message = t.status_editing_field.to_string();
+            }
+            2 => {
+                // Inline image mode.
+                let all = ImageMode::all();
+                let cur = all
+                    .iter()
+                    .position(|&m| m == self.settings.image_mode)
+                    .unwrap_or(0);
+                let next_mode = all[(cur + 1) % all.len()];
+                let mut next = self.settings.clone();
+                next.image_mode = next_mode;
+                match self.persist_settings_change(next) {
+                    Ok(()) => {
+                        let t = i18n::strings(self.language);
+                        if next_mode == ImageMode::Off {
+                            if self.image_manager.is_enabled() {
+                                self.needs_graphics_clear = true;
+                            }
+                            self.image_manager.disable();
+                            self.image_layout_gen = self.image_layout_gen.wrapping_add(1);
+                            self.status_message = t.settings_saved.to_string();
+                        } else if !self.image_manager.is_supported() {
+                            self.status_message = t.settings_images_restart_note.to_string();
+                        } else {
+                            self.status_message = t.settings_saved.to_string();
+                        }
+                        self.refresh_settings_page_preserving_selection();
+                    }
+                    Err(msg) => {
+                        self.status_message = msg;
+                    }
+                }
+            }
+            3 => {
+                // Mouse capture.
+                let mut next = self.settings.clone();
+                next.mouse_capture = !next.mouse_capture;
+                let new_val = next.mouse_capture;
+                match self.persist_settings_change(next) {
+                    Ok(()) => {
+                        self.mouse_capture = new_val;
+                        self.refresh_settings_page_preserving_selection();
+                        self.status_message =
+                            i18n::strings(self.language).settings_saved.to_string();
+                    }
+                    Err(msg) => {
+                        self.status_message = msg;
+                    }
+                }
+            }
+            4 => {
+                // Default JS mode for new tabs.
+                let mut next = self.settings.clone();
+                next.default_js_mode = !next.default_js_mode;
+                let new_val = next.default_js_mode;
+                match self.persist_settings_change(next) {
+                    Ok(()) => {
+                        if !self.cli_overrides.js_mode {
+                            self.default_js_mode = new_val;
+                        }
+                        self.refresh_settings_page_preserving_selection();
+                        self.status_message =
+                            i18n::strings(self.language).settings_saved.to_string();
+                    }
+                    Err(msg) => {
+                        self.status_message = msg;
+                    }
+                }
+            }
+            5 => {
+                // Video mode: None (auto) -> Drm -> Kitty -> Sixel -> Tct -> None.
+                let modes: [Option<VideoMode>; 5] = [
+                    None,
+                    Some(VideoMode::Drm),
+                    Some(VideoMode::Kitty),
+                    Some(VideoMode::Sixel),
+                    Some(VideoMode::Tct),
+                ];
+                let cur = modes
+                    .iter()
+                    .position(|&m| m == self.settings.video_mode)
+                    .unwrap_or(0);
+                let next_video = modes[(cur + 1) % modes.len()];
+                let mut next = self.settings.clone();
+                next.video_mode = next_video;
+                match self.persist_settings_change(next) {
+                    Ok(()) => {
+                        self.refresh_settings_page_preserving_selection();
+                        self.status_message =
+                            i18n::strings(self.language).settings_saved.to_string();
+                    }
+                    Err(msg) => {
+                        self.status_message = msg;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_settings_search_template(&mut self, raw: String) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
+        let cleaned = sanitize_inline(&raw).trim().to_owned();
+        if let Err(err) = net::validate_search_template(&cleaned) {
+            self.status_message = format!("{}: {}", t.err_prefix, err.localized(lang));
+            return;
+        }
+        let mut next = self.settings.clone();
+        next.search_template = cleaned;
+        match self.persist_settings_change(next) {
+            Ok(()) => {
+                self.refresh_settings_page_preserving_selection();
+                self.status_message = t.settings_saved.to_string();
+            }
+            Err(msg) => {
+                self.status_message = msg;
+            }
+        }
+    }
+
     fn activate_field(&mut self, form_idx: usize, field_idx: usize) {
+        if self.is_on_settings_page() {
+            self.activate_settings_field(field_idx);
+            return;
+        }
         enum Action {
             Edit(FieldEdit),
             Toggled(bool),
@@ -1530,6 +2073,8 @@ impl App {
             Missing,
         }
 
+        let lang = self.language;
+        let t = i18n::strings(lang);
         let is_js_live = self.tab().js_mode
             && self
                 .tab()
@@ -1570,13 +2115,13 @@ impl App {
                     }
                     FieldKind::Checkbox { .. } => Action::JsClick {
                         dom_id,
-                        status: "Przełączanie pola...".to_string(),
+                        status: t.status_toggling_field.to_string(),
                         was_submit: false,
                         had_password: false,
                     },
                     FieldKind::Radio { .. } => Action::JsClick {
                         dom_id,
-                        status: "Wybieranie opcji...".to_string(),
+                        status: t.status_selecting_option.to_string(),
                         was_submit: false,
                         had_password: false,
                     },
@@ -1604,13 +2149,13 @@ impl App {
                             .any(|f| !f.disabled && matches!(f.kind, FieldKind::Password));
                         if has_password && form.action.scheme() != "https" {
                             Action::JsError(
-                                "Formularz: Ze względów bezpieczeństwa formularz z hasłem nie może być wysłany przez HTTP"
-                                    .to_string(),
+                                EngineError::Form(FormError::InsecurePasswordSubmit)
+                                    .localized(lang),
                             )
                         } else {
                             Action::JsClick {
                                 dom_id,
-                                status: "Wysyłanie formularza...".to_string(),
+                                status: t.status_submitting_form.to_string(),
                                 was_submit: true,
                                 had_password: has_password,
                             }
@@ -1618,7 +2163,7 @@ impl App {
                     }
                     FieldKind::Button => Action::JsClick {
                         dom_id,
-                        status: "Klikanie przycisku...".to_string(),
+                        status: t.status_clicking_button.to_string(),
                         was_submit: false,
                         had_password: false,
                     },
@@ -1689,26 +2234,26 @@ impl App {
                 self.mode = Mode::EditingField;
                 self.link_number_buf.clear();
                 self.status_message = if is_pw {
-                    "Edycja hasła: Enter zatwierdza, Esc anuluje.".to_string()
+                    t.status_editing_password.to_string()
                 } else {
-                    "Edycja pola: Enter zatwierdza, Esc anuluje.".to_string()
+                    t.status_editing_field.to_string()
                 };
             }
             Action::Toggled(checked) => {
                 self.tab_mut().invalidate_layout();
                 self.status_message = if checked {
-                    "Zaznaczono pole.".to_string()
+                    t.status_field_checked.to_string()
                 } else {
-                    "Odznaczono pole.".to_string()
+                    t.status_field_unchecked.to_string()
                 };
             }
             Action::RadioSelected => {
                 self.tab_mut().invalidate_layout();
-                self.status_message = "Wybrano opcję.".to_string();
+                self.status_message = t.status_radio_selected.to_string();
             }
             Action::SelectCycled(label) => {
                 self.tab_mut().invalidate_layout();
-                self.status_message = format!("Wybrano: {label}");
+                self.status_message = i18n::fmt_selected_option(lang, &label);
             }
             Action::Submit => self.submit_form(form_idx, Some(field_idx)),
             Action::JsClick {
@@ -1723,31 +2268,32 @@ impl App {
                 label,
             } => self.start_js_interaction(
                 JsAction::SelectOption { dom_id, index },
-                format!("Wybieranie: {label}..."),
+                i18n::fmt_selecting_option_named(lang, &label),
                 false,
                 false,
             ),
             Action::JsError(msg) => {
-                self.status_message = format!("Błąd: {}", sanitize_inline(&msg));
+                self.status_message = format!("{}: {}", t.err_prefix, sanitize_inline(&msg));
             }
             Action::ButtonNeedsJs => {
-                self.status_message = "Przycisk wymaga trybu JS (wciśnij 'J').".to_string();
+                self.status_message = t.status_button_needs_js.to_string();
             }
             Action::FileUnsupported => {
-                self.status_message =
-                    "Wysyłanie plików w formularzach nie jest obsługiwane.".to_string();
+                self.status_message = t.status_file_upload_unsupported.to_string();
             }
             Action::Disabled => {
-                self.status_message = "To pole jest nieaktywne.".to_string();
+                self.status_message = t.status_field_disabled.to_string();
             }
             Action::EmptySelect => {
-                self.status_message = "Brak opcji do wyboru.".to_string();
+                self.status_message = t.status_empty_select.to_string();
             }
             Action::Missing => {}
         }
     }
 
     fn submit_form(&mut self, form_idx: usize, submit_field: Option<usize>) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         let built = {
             let Some(page) = self.tab().current_page() else {
                 return;
@@ -1762,7 +2308,7 @@ impl App {
         let (request, action_display) = match built {
             Ok(pair) => pair,
             Err(err) => {
-                self.status_message = format!("Błąd: {}", sanitize_inline(&err.to_string()));
+                self.status_message = format!("{}: {}", t.err_prefix, err.localized(lang));
                 return;
             }
         };
@@ -1802,7 +2348,7 @@ impl App {
         };
 
         self.link_number_buf.clear();
-        self.status_message = format!("Wysyłanie formularza: {display_url}");
+        self.status_message = i18n::fmt_submitting_form_url(lang, &display_url);
 
         let engine = if use_js {
             Arc::clone(&self.js_engine)
@@ -1817,7 +2363,7 @@ impl App {
                 Err(EngineError::Net(NetError::DownloadRequired(offer))) => {
                     LoadOutcome::Download(*offer)
                 }
-                Err(err) => LoadOutcome::Error(err.to_string()),
+                Err(err) => LoadOutcome::EngineError(err),
             };
             let _ = tx.send(LoadResult {
                 tab_id,
@@ -1830,7 +2376,8 @@ impl App {
     }
 
     pub fn open_help(&mut self) {
-        let page = build_help_page();
+        let lang = self.language;
+        let page = build_help_page(lang);
         let already_on_help = self
             .current_page()
             .is_some_and(|p| p.url.as_str() == HELP_PAGE_URL);
@@ -1845,7 +2392,7 @@ impl App {
             }
         }
         self.link_number_buf.clear();
-        self.status_message = "Pomoc (wciśnij 'h' lub Backspace, aby wrócić).".to_string();
+        self.status_message = i18n::strings(lang).status_help_hint.to_string();
     }
 
     pub fn poll_loads(&mut self) {
@@ -1859,6 +2406,8 @@ impl App {
                 continue;
             }
 
+            let lang = self.language;
+            let t = i18n::strings(lang);
             let is_active = tab_idx == self.active_tab;
             self.tabs[tab_idx].loading = false;
 
@@ -1884,17 +2433,34 @@ impl App {
                         } else if let Some(err) = history_err {
                             self.status_message = err;
                         } else if reader_fallback {
-                            self.status_message = format!(
-                                "Tryb samej treści: brak wyodrębnionej treści — pokazano pełną stronę ({display_title})."
-                            );
+                            self.status_message =
+                                i18n::fmt_reader_fallback_title(lang, &display_title);
                         } else {
-                            self.status_message = format!("Załadowano: {display_title}");
+                            self.status_message = i18n::fmt_loaded(lang, &display_title);
                         }
                     } else if let Some(err) = history_err {
                         self.status_message = err;
                     } else {
                         self.status_message =
-                            format!("Karta {}: załadowano {display_title}", tab_idx + 1);
+                            i18n::fmt_tab_loaded(lang, tab_idx + 1, &display_title);
+                    }
+                }
+                LoadOutcome::YoutubeResults { query, videos } => {
+                    let page = youtube::build_results_page(&query, &videos, lang);
+                    let history_err = self.record_persistent_history(&page.url, &page.title);
+                    let display_title = self.tabs[tab_idx].push_history_page(page);
+                    if is_active {
+                        self.link_number_buf.clear();
+                        if let Some(err) = history_err {
+                            self.status_message = err;
+                        } else {
+                            self.status_message = i18n::fmt_loaded(lang, &display_title);
+                        }
+                    } else if let Some(err) = history_err {
+                        self.status_message = err;
+                    } else {
+                        self.status_message =
+                            i18n::fmt_tab_loaded(lang, tab_idx + 1, &display_title);
                     }
                 }
                 LoadOutcome::JsUpdated {
@@ -1919,52 +2485,59 @@ impl App {
                         if let Some(err) = history_err {
                             self.status_message = err;
                         } else if navigated {
-                            self.status_message = format!("Załadowano: {display_title}");
+                            self.status_message = i18n::fmt_loaded(lang, &display_title);
                         } else {
-                            self.status_message = format!("Zaktualizowano: {display_title}");
+                            self.status_message = i18n::fmt_updated(lang, &display_title);
                         }
                     } else if let Some(err) = history_err {
                         self.status_message = err;
                     } else {
                         self.status_message =
-                            format!("Karta {}: zaktualizowano {display_title}", tab_idx + 1);
+                            i18n::fmt_tab_updated(lang, tab_idx + 1, &display_title);
                     }
                 }
                 LoadOutcome::JsStale { page, reason } => {
                     self.tabs[tab_idx].replace_current_page_preserving_scroll(page);
-                    let clean_reason = sanitize_inline(&reason);
                     if is_active {
                         self.link_number_buf.clear();
-                        self.status_message =
-                            format!("Strona zmieniła się ({clean_reason}) — odświeżono widok.");
+                        self.status_message = i18n::fmt_js_stale(lang, &reason);
                     } else {
-                        self.status_message = format!(
-                            "Karta {}: strona zmieniła się ({clean_reason}) — odświeżono widok.",
-                            tab_idx + 1
-                        );
+                        self.status_message = i18n::fmt_tab_js_stale(lang, tab_idx + 1, &reason);
                     }
                 }
                 LoadOutcome::Download(offer) => {
                     self.tabs[tab_idx].sync_address_bar_to_current_page();
                     self.prompt_download(offer);
                 }
-                LoadOutcome::Error(err) => {
+                LoadOutcome::EngineError(err) => {
                     self.tabs[tab_idx].sync_address_bar_to_current_page();
-                    let clean_err = sanitize_inline(&err);
+                    let clean_err = err.localized(lang);
                     if is_active {
-                        self.status_message = format!("Błąd: {clean_err}");
+                        self.status_message = format!("{}: {clean_err}", t.err_prefix);
                     } else {
-                        self.status_message = format!("Karta {} błąd: {clean_err}", tab_idx + 1);
+                        self.status_message = i18n::fmt_tab_error(lang, tab_idx + 1, &clean_err);
+                    }
+                }
+                LoadOutcome::YoutubeError(err) => {
+                    self.tabs[tab_idx].sync_address_bar_to_current_page();
+                    let clean_err = err.localized(lang);
+                    if is_active {
+                        self.status_message = format!("{}: {clean_err}", t.err_prefix);
+                    } else {
+                        self.status_message = i18n::fmt_tab_error(lang, tab_idx + 1, &clean_err);
                     }
                 }
             }
         }
 
         while let Ok(ev) = self.download_rx.try_recv() {
+            let lang = self.language;
+            let t = i18n::strings(lang);
             match ev {
                 DownloadEvent::ProbeReady(Ok(offer)) => self.prompt_download(offer),
                 DownloadEvent::ProbeReady(Err(err)) => {
-                    self.status_message = format!("Błąd pobierania: {}", sanitize_inline(&err));
+                    self.status_message =
+                        format!("{}: {}", t.err_download_prefix, err.localized(lang));
                 }
                 DownloadEvent::Progress {
                     id,
@@ -1982,10 +2555,10 @@ impl App {
                     if self.active_download.as_ref().is_some_and(|dl| dl.id == id) {
                         self.active_download = None;
                     }
-                    self.status_message = format!(
-                        "Pobrano: {} ({})",
-                        sanitize_inline(&path.display().to_string()),
-                        net::format_byte_size(bytes)
+                    self.status_message = i18n::fmt_downloaded(
+                        lang,
+                        &sanitize_inline(&path.display().to_string()),
+                        &net::format_byte_size(bytes),
                     );
                 }
                 DownloadEvent::Cancelled { id, filename } => {
@@ -1993,13 +2566,14 @@ impl App {
                         self.active_download = None;
                     }
                     self.status_message =
-                        format!("Anulowano pobieranie: {}", sanitize_inline(&filename));
+                        i18n::fmt_download_cancelled_name(lang, &sanitize_inline(&filename));
                 }
                 DownloadEvent::Failed { id, error } => {
                     if self.active_download.as_ref().is_some_and(|dl| dl.id == id) {
                         self.active_download = None;
                     }
-                    self.status_message = format!("Błąd pobierania: {}", sanitize_inline(&error));
+                    self.status_message =
+                        format!("{}: {}", t.err_download_prefix, error.localized(lang));
                 }
             }
         }
@@ -2010,9 +2584,10 @@ impl App {
     }
 
     pub fn go_back(&mut self) {
+        let lang = self.language;
         let can_back = self.tab().history_index.is_some_and(|idx| idx > 0);
         if !can_back {
-            self.status_message = "Brak wcześniejszej strony w historii.".to_string();
+            self.status_message = i18n::strings(lang).status_no_prev_history.to_string();
             return;
         }
 
@@ -2026,21 +2601,18 @@ impl App {
         };
         self.link_number_buf.clear();
         if let Some((title, from_post)) = restored {
-            self.status_message = if from_post {
-                format!("Historia (wynik POST, nie wysłano ponownie): {title}")
-            } else {
-                format!("Historia: {title}")
-            };
+            self.status_message = i18n::fmt_history_entry(lang, &title, from_post);
         }
     }
 
     pub fn go_forward(&mut self) {
+        let lang = self.language;
         let can_forward = self
             .tab()
             .history_index
             .is_some_and(|idx| idx + 1 < self.tab().history.len());
         if !can_forward {
-            self.status_message = "Brak kolejnej strony w historii.".to_string();
+            self.status_message = i18n::strings(lang).status_no_next_history.to_string();
             return;
         }
 
@@ -2054,11 +2626,7 @@ impl App {
         };
         self.link_number_buf.clear();
         if let Some((title, from_post)) = restored {
-            self.status_message = if from_post {
-                format!("Historia (wynik POST, nie wysłano ponownie): {title}")
-            } else {
-                format!("Historia: {title}")
-            };
+            self.status_message = i18n::fmt_history_entry(lang, &title, from_post);
         }
     }
 
@@ -2119,8 +2687,11 @@ impl App {
                         if self.images_enabled() && !self.images_is_kitty() {
                             self.needs_graphics_clear = true;
                         }
-                        self.status_message =
-                            format!("Karta {}/{}", self.active_tab + 1, self.tabs.len());
+                        self.status_message = i18n::fmt_switched_tab(
+                            self.language,
+                            self.active_tab + 1,
+                            self.tabs.len(),
+                        );
                     }
                     return;
                 }
@@ -2176,23 +2747,23 @@ impl App {
             self.needs_graphics_clear = true;
         }
 
+        let t = i18n::strings(self.language);
         if !enabled {
-            self.status_message = "Tryb samej treści: wyłączony.".to_string();
+            self.status_message = t.status_reader_off.to_string();
         } else if has_page && !has_reader_blocks {
-            self.status_message =
-                "Tryb samej treści: brak wyodrębnionej treści — pokazano pełną stronę.".to_string();
+            self.status_message = t.status_reader_fallback.to_string();
         } else {
-            self.status_message = "Tryb samej treści: włączony.".to_string();
+            self.status_message = t.status_reader_on.to_string();
         }
     }
 
     pub fn toggle_mouse_capture(&mut self) {
         self.mouse_capture = !self.mouse_capture;
+        let t = i18n::strings(self.language);
         if self.mouse_capture {
-            self.status_message = "Przechwytywanie myszy: włączone ('m' wyłącza).".to_string();
+            self.status_message = t.status_mouse_on.to_string();
         } else {
-            self.status_message =
-                "Przechwytywanie myszy: wyłączone (można zaznaczać tekst, 'm' włącza).".to_string();
+            self.status_message = t.status_mouse_off.to_string();
         }
     }
 
@@ -2201,12 +2772,12 @@ impl App {
         self.search_input = self.tab().search_query.clone().unwrap_or_default();
         self.search_cursor = self.search_input.chars().count();
         self.link_number_buf.clear();
-        self.status_message = "Szukaj na stronie: Enter szuka, Esc kończy.".to_string();
+        self.status_message = i18n::strings(self.language).status_search_start.to_string();
     }
 
     fn clear_search(&mut self) {
         self.tab_mut().clear_search_state();
-        self.status_message = "Zakończono wyszukiwanie.".to_string();
+        self.status_message = i18n::strings(self.language).status_search_ended.to_string();
     }
 
     fn ensure_search_up_to_date(&mut self) {
@@ -2252,20 +2823,21 @@ impl App {
             None => {
                 self.tab_mut().search_match_index = None;
                 self.status_message =
-                    format!("Brak trafień dla: „{}”", sanitize_inline(&query));
+                    i18n::fmt_search_no_matches(self.language, &sanitize_inline(&query));
             }
         }
     }
 
     fn search_next(&mut self) {
+        let lang = self.language;
         let Some(query) = self.tab().search_query.clone() else {
-            self.status_message = "Brak aktywnego wyszukiwania (wciśnij 'f').".to_string();
+            self.status_message = i18n::strings(lang).status_no_active_search.to_string();
             return;
         };
         self.ensure_search_up_to_date();
         let count = self.tab().search_matches.len();
         if count == 0 {
-            self.status_message = format!("Brak trafień dla: „{}”", sanitize_inline(&query));
+            self.status_message = i18n::fmt_search_no_matches(lang, &sanitize_inline(&query));
             return;
         }
         let next = match self.tab().search_match_index {
@@ -2276,14 +2848,15 @@ impl App {
     }
 
     fn search_prev(&mut self) {
+        let lang = self.language;
         let Some(query) = self.tab().search_query.clone() else {
-            self.status_message = "Brak aktywnego wyszukiwania (wciśnij 'f').".to_string();
+            self.status_message = i18n::strings(lang).status_no_active_search.to_string();
             return;
         };
         self.ensure_search_up_to_date();
         let count = self.tab().search_matches.len();
         if count == 0 {
-            self.status_message = format!("Brak trafień dla: „{}”", sanitize_inline(&query));
+            self.status_message = i18n::fmt_search_no_matches(lang, &sanitize_inline(&query));
             return;
         }
         let prev = match self.tab().search_match_index {
@@ -2314,12 +2887,8 @@ impl App {
             (count, tab.search_query.clone().unwrap_or_default())
         };
 
-        self.status_message = format!(
-            "Trafienie {}/{}: „{}” (n/N kolejne, Esc kończy)",
-            idx + 1,
-            count,
-            sanitize_inline(&query)
-        );
+        self.status_message =
+            i18n::fmt_search_match(self.language, idx + 1, count, &sanitize_inline(&query));
     }
 
     fn handle_searching_key(&mut self, key: KeyEvent) {
@@ -2334,8 +2903,10 @@ impl App {
     }
 
     fn handle_confirming_key(&mut self, key: KeyEvent) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         match key.code {
-            KeyCode::Char('t') | KeyCode::Char('T') => {
+            KeyCode::Char(c) if i18n::is_confirm_yes(lang, c) => {
                 self.mode = Mode::Normal;
                 let Some(action) = self.pending_confirm.take() else {
                     return;
@@ -2345,14 +2916,26 @@ impl App {
                     ConfirmAction::Download(offer) => self.start_download(offer),
                 }
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            KeyCode::Char(c) if i18n::is_confirm_no(lang, c) => {
                 self.mode = Mode::Normal;
                 match self.pending_confirm.take() {
                     Some(ConfirmAction::ClearHistory) => {
-                        self.status_message = "Anulowano czyszczenie historii.".to_string();
+                        self.status_message = t.status_clear_history_cancelled.to_string();
                     }
                     Some(ConfirmAction::Download(_)) => {
-                        self.status_message = "Anulowano pobieranie.".to_string();
+                        self.status_message = t.status_download_cancelled.to_string();
+                    }
+                    None => {}
+                }
+            }
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                match self.pending_confirm.take() {
+                    Some(ConfirmAction::ClearHistory) => {
+                        self.status_message = t.status_clear_history_cancelled.to_string();
+                    }
+                    Some(ConfirmAction::Download(_)) => {
+                        self.status_message = t.status_download_cancelled.to_string();
                     }
                     None => {}
                 }
@@ -2371,6 +2954,7 @@ impl App {
                 self.should_quit = true;
             }
             KeyCode::Char('?') => self.open_help(),
+            KeyCode::Char('S') => self.open_settings(),
             KeyCode::Char('J') => self.toggle_js_mode(),
             KeyCode::Char('r') => self.toggle_reader_mode(),
             KeyCode::Char('i') => self.toggle_images(),
@@ -2400,8 +2984,9 @@ impl App {
                 }
                 self.update_address_suggestions();
                 self.link_number_buf.clear();
-                self.status_message =
-                    "Edycja adresu: Tab uzupełnia, Enter ładuje/szuka, Esc anuluje.".to_string();
+                self.status_message = i18n::strings(self.language)
+                    .status_edit_address_hint
+                    .to_string();
             }
             KeyCode::Tab => self.select_next_target(),
             KeyCode::BackTab => self.select_prev_target(),
@@ -2409,7 +2994,9 @@ impl App {
             KeyCode::Esc => {
                 if !self.link_number_buf.is_empty() {
                     self.link_number_buf.clear();
-                    self.status_message = "Wyczyszczono numer linku.".to_string();
+                    self.status_message = i18n::strings(self.language)
+                        .status_link_num_cleared
+                        .to_string();
                 } else if self.tab().search_query.is_some() {
                     self.clear_search();
                 } else {
@@ -2419,22 +3006,20 @@ impl App {
             KeyCode::Char(c) if c.is_ascii_digit() => {
                 if self.link_number_buf.len() < MAX_LINK_NUMBER_DIGITS {
                     self.link_number_buf.push(c);
-                    self.status_message = format!(
-                        "Numer linku: {} (Enter otwiera, Esc anuluje)",
-                        self.link_number_buf
-                    );
+                    self.status_message =
+                        i18n::fmt_link_number_buf(self.language, &self.link_number_buf);
                 }
             }
             KeyCode::Backspace => {
                 if !self.link_number_buf.is_empty() {
                     self.link_number_buf.pop();
                     if self.link_number_buf.is_empty() {
-                        self.status_message = "Wyczyszczono numer linku.".to_string();
+                        self.status_message = i18n::strings(self.language)
+                            .status_link_num_cleared
+                            .to_string();
                     } else {
-                        self.status_message = format!(
-                            "Numer linku: {} (Enter otwiera, Esc anuluje)",
-                            self.link_number_buf
-                        );
+                        self.status_message =
+                            i18n::fmt_link_number_buf(self.language, &self.link_number_buf);
                     }
                 } else {
                     self.go_back();
@@ -2469,15 +3054,16 @@ impl App {
     }
 
     fn select_next_target(&mut self) {
+        let lang = self.language;
         let next = {
             let tab = self.tab();
             let Some(targets) = tab.cached_layout.as_ref().map(|c| &c.layout.targets) else {
-                self.status_message = "Brak linków na stronie.".to_string();
+                self.status_message = i18n::strings(lang).status_no_links.to_string();
                 return;
             };
             let count = targets.len();
             if count == 0 {
-                self.status_message = "Brak linków na stronie.".to_string();
+                self.status_message = i18n::strings(lang).status_no_links.to_string();
                 return;
             }
 
@@ -2493,16 +3079,17 @@ impl App {
     }
 
     fn select_prev_target(&mut self) {
+        let lang = self.language;
         let viewport_height = self.viewport_height;
         let prev = {
             let tab = self.tab();
             let Some(targets) = tab.cached_layout.as_ref().map(|c| &c.layout.targets) else {
-                self.status_message = "Brak linków na stronie.".to_string();
+                self.status_message = i18n::strings(lang).status_no_links.to_string();
                 return;
             };
             let count = targets.len();
             if count == 0 {
-                self.status_message = "Brak linków na stronie.".to_string();
+                self.status_message = i18n::strings(lang).status_no_links.to_string();
                 return;
             }
 
@@ -2522,6 +3109,7 @@ impl App {
     fn focus_target(&mut self, idx: usize) {
         self.link_number_buf.clear();
         let viewport_height = self.viewport_height;
+        let lang = self.language;
 
         let target = {
             let tab = self.tab_mut();
@@ -2546,31 +3134,17 @@ impl App {
         };
 
         self.status_message = match target.kind {
-            TargetKind::Link => format!(
-                "Link [{}]: {}",
-                target.number,
-                sanitize_inline(target.url.as_str())
-            ),
-            TargetKind::Image => format!(
-                "Obraz [{}]: {}",
-                target.number,
-                sanitize_inline(target.url.as_str())
-            ),
+            TargetKind::Link => {
+                i18n::fmt_focus_link(lang, target.number, &sanitize_inline(target.url.as_str()))
+            }
+            TargetKind::Image => {
+                i18n::fmt_focus_image(lang, target.number, &sanitize_inline(target.url.as_str()))
+            }
             TargetKind::Field { .. } => {
-                let label = sanitize_inline(&target.label);
-                if label.is_empty() {
-                    format!("Pole formularza [{}]", target.number)
-                } else {
-                    format!("Pole [{}]: {label}", target.number)
-                }
+                i18n::fmt_focus_field(lang, target.number, &sanitize_inline(&target.label))
             }
             TargetKind::Clickable => {
-                let label = sanitize_inline(&target.label);
-                if label.is_empty() {
-                    format!("Element klikalny [{}]", target.number)
-                } else {
-                    format!("Element [{}]: {label}", target.number)
-                }
+                i18n::fmt_focus_clickable(lang, target.number, &sanitize_inline(&target.label))
             }
         };
     }
@@ -2579,7 +3153,7 @@ impl App {
         if !self.link_number_buf.is_empty() {
             let raw = std::mem::take(&mut self.link_number_buf);
             let Ok(number) = raw.parse::<usize>() else {
-                self.status_message = format!("Nieprawidłowy numer linku: {raw}");
+                self.status_message = i18n::fmt_invalid_link_num(self.language, &raw);
                 return;
             };
             let target = self
@@ -2591,7 +3165,7 @@ impl App {
             match target {
                 Some(t) => self.open_target(&t),
                 None => {
-                    self.status_message = format!("Brak linku o numerze {number}.");
+                    self.status_message = i18n::fmt_link_not_found(self.language, number);
                 }
             }
             return;
@@ -2611,6 +3185,8 @@ impl App {
     }
 
     fn handle_editing_key(&mut self, key: KeyEvent) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         let char_len = self.address_input.chars().count();
         self.address_cursor = self.address_cursor.min(char_len);
 
@@ -2619,7 +3195,7 @@ impl App {
                 self.mode = Mode::Normal;
                 self.address_suggestions.clear();
                 self.suggestion_index = None;
-                self.status_message = "Anulowano edycję adresu.".to_string();
+                self.status_message = t.status_edit_address_cancelled.to_string();
             }
             KeyCode::Tab | KeyCode::Down => {
                 self.cycle_address_suggestion(true);
@@ -2630,8 +3206,7 @@ impl App {
             KeyCode::Enter => {
                 if let Some(query) = parse_yt_command(&self.address_input).map(str::to_owned) {
                     if query.is_empty() {
-                        self.status_message =
-                            "Błąd: Podaj frazę po :yt (np. :yt rust)".to_string();
+                        self.status_message = t.status_yt_empty.to_string();
                     } else {
                         self.mode = Mode::Normal;
                         self.address_suggestions.clear();
@@ -2639,7 +3214,10 @@ impl App {
                         self.start_youtube_search(query);
                     }
                 } else {
-                    match net::parse_address_or_search(&self.address_input) {
+                    match net::parse_address_or_search_with_default(
+                        &self.address_input,
+                        Some(&self.settings.search_template),
+                    ) {
                         Ok(url) => {
                             self.mode = Mode::Normal;
                             self.address_suggestions.clear();
@@ -2648,7 +3226,7 @@ impl App {
                         }
                         Err(err) => {
                             self.status_message =
-                                format!("Błąd: {}", sanitize_inline(&err.to_string()));
+                                format!("{}: {}", t.err_prefix, err.localized(lang));
                         }
                     }
                 }
@@ -2704,17 +3282,24 @@ impl App {
     }
 
     fn handle_field_editing_key(&mut self, key: KeyEvent) {
+        let lang = self.language;
+        let t = i18n::strings(lang);
         match key.code {
             KeyCode::Esc => {
                 self.field_edit = None;
                 self.mode = Mode::Normal;
-                self.status_message = "Anulowano edycję pola.".to_string();
+                self.status_message = t.status_edit_field_cancelled.to_string();
             }
             KeyCode::Enter => {
                 self.mode = Mode::Normal;
                 let Some(edit) = self.field_edit.take() else {
                     return;
                 };
+
+                if self.is_on_settings_page() {
+                    self.commit_settings_search_template(edit.value);
+                    return;
+                }
 
                 let js_dispatch = {
                     let tab = self.tab();
@@ -2744,15 +3329,19 @@ impl App {
                     js_dispatch
                 {
                     if insecure_submit {
-                        self.status_message = "Błąd: Formularz: Ze względów bezpieczeństwa formularz z hasłem nie może być wysłany przez HTTP".to_string();
+                        self.status_message = format!(
+                            "{}: {}",
+                            t.err_prefix,
+                            EngineError::Form(FormError::InsecurePasswordSubmit).localized(lang)
+                        );
                         return;
                     }
                     let status = if edit.is_password {
-                        "Wpisywanie hasła...".to_string()
+                        t.status_typing_password.to_string()
                     } else if should_auto_submit {
-                        "Wysyłanie formularza...".to_string()
+                        t.status_submitting_form.to_string()
                     } else {
-                        "Wpisywanie w pole...".to_string()
+                        t.status_typing_field.to_string()
                     };
                     self.start_js_interaction(
                         JsAction::TypeText {
@@ -2785,7 +3374,7 @@ impl App {
                 if should_auto_submit {
                     self.submit_form(edit.form, None);
                 } else {
-                    self.status_message = "Zaktualizowano pole.".to_string();
+                    self.status_message = t.status_field_updated.to_string();
                 }
             }
             _ => {
@@ -2878,33 +3467,14 @@ fn match_suggestion_rank(query_lower: &str, url: &str, title: &str) -> Option<u8
     None
 }
 
-fn build_help_page() -> Page {
+fn build_help_page(lang: Language) -> Page {
+    let t = i18n::strings(lang);
     let url = Url::parse(HELP_PAGE_URL).expect("valid static help URL");
-    let items = [
-        ("g /", "Edycja adresu, zapytania lub :yt <fraza> (Tab uzupełnia z historii i zakładek)"),
-        ("f / Ctrl+F", "Szukanie tekstu na stronie (n/N kolejne/poprzednie, Esc kończy)"),
-        ("Delete / Ctrl+U", "Wyczyść całe pole w pasku adresu, edycji pola formularza i szukaniu"),
-        ("r", "Przełącz tryb samej treści"),
-        ("i", "Włącz / wyłącz obrazki w treści strony"),
-        ("m", "Włącz / wyłącz przechwytywanie myszy (zaznaczanie tekstu)"),
-        ("Mysz", "Kółko przewija; kliknięcie otwiera link, obraz, pole lub kartę"),
-        ("Tab / Shift+Tab", "Wybór kolejnego / poprzedniego linku lub pola"),
-        ("0-9 + Enter", "Otwarcie linku, obrazu lub pola po numerze"),
-        ("Enter", "Otwarcie wybranego linku, obrazu lub edycja/wysłanie pola"),
-        ("j / k / strzałki", "Przewijanie w dół / w górę (Spacja/PgDn/PgUp/Home/G)"),
-        ("h / l / Backspace", "Historia karty wstecz / naprzód"),
-        ("H / c", "Trwała historia przeglądania / wyczyść historię (z potwierdzeniem)"),
-        ("D / X", "Pobierz wybrany link (lub obraz) / anuluj trwające pobieranie"),
-        ("t / x / [ / ]", "Nowa karta / zamknij kartę / poprzednia / następna karta"),
-        ("b / B / d", "Dodaj zakładkę / lista zakładek / usuń zaznaczoną zakładkę"),
-        ("J", "Przełącz silnik HTML / Firefox JS"),
-        ("?", "Ta strona pomocy"),
-        ("q / Ctrl+C", "Wyjście z programu"),
-    ];
+    let items = i18n::help_items(lang);
     let mut blocks = Vec::with_capacity(items.len() + 1);
     blocks.push(Block::Heading {
         level: 1,
-        spans: vec![Span::Text("Pomoc — skróty klawiszowe".to_owned())],
+        spans: vec![Span::Text(t.help_heading.to_owned())],
     });
     for (keys, desc) in items {
         blocks.push(Block::ListItem {
@@ -2915,7 +3485,7 @@ fn build_help_page() -> Page {
     }
     Page {
         url,
-        title: "Pomoc".to_owned(),
+        title: t.help_title.to_owned(),
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
@@ -3071,7 +3641,7 @@ mod tests {
                 request_id: 1,
                 replace_current: false,
                 from_post: false,
-                outcome: LoadOutcome::Error("timeout".to_string()),
+                outcome: LoadOutcome::EngineError(EngineError::Browser("timeout".to_string())),
             })
             .unwrap();
 
@@ -3401,11 +3971,11 @@ mod tests {
         app.tab_mut()
             .push_history_page(sample_page("https://rust-lang.org/", "Rust"));
         app.handle_key(key(KeyCode::Char('b')));
-        assert!(app.status_message.contains("Dodano"));
+        assert!(app.status_message.contains("Bookmarked:"));
 
         // Duplicate is rejected cleanly.
         app.handle_key(key(KeyCode::Char('b')));
-        assert!(app.status_message.contains("już w zakładkach"));
+        assert!(app.status_message.contains("already bookmarked"));
 
         // Open bookmarks list as a normal Page with links.
         app.handle_key(key(KeyCode::Char('B')));
@@ -3415,13 +3985,13 @@ mod tests {
         // Select bookmark #1 with Tab and delete it with 'd'.
         app.handle_key(key(KeyCode::Tab));
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(app.status_message.contains("Usunięto zakładkę"));
+        assert!(app.status_message.contains("Removed bookmark:"));
         assert!(storage::load_bookmarks(&path).unwrap().is_empty());
 
         // Corrupted file surfaces visible error and is NOT overwritten.
         fs::write(&path, b"corrupted!").unwrap();
         app.handle_key(key(KeyCode::Char('B')));
-        assert!(app.status_message.contains("Uszkodzony plik zakładek"));
+        assert!(app.status_message.contains("Corrupted bookmarks file"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "corrupted!");
 
         let _ = fs::remove_dir_all(&dir);
@@ -3716,11 +4286,17 @@ mod tests {
         let mut app = App::new(Arc::new(DummyEngine));
         app.handle_key(key(KeyCode::Char('?')));
         assert_eq!(app.current_page().unwrap().url.as_str(), HELP_PAGE_URL);
-        assert_eq!(app.current_page().unwrap().title, "Pomoc");
+        assert_eq!(app.current_page().unwrap().title, "Help");
         let help_text = format!("{:?}", app.current_page().unwrap().blocks);
         assert!(help_text.contains("f / Ctrl+F"));
-        assert!(help_text.contains("tryb samej treści"));
-        assert!(help_text.contains("przechwytywanie myszy"));
+        assert!(help_text.contains("reader mode"));
+        assert!(help_text.contains("mouse capture"));
+        assert!(help_text.contains("Open settings page"));
+
+        app.set_language(Language::Pl);
+        assert_eq!(app.current_page().unwrap().title, "Pomoc");
+        let help_pl = format!("{:?}", app.current_page().unwrap().blocks);
+        assert!(help_pl.contains("Otwórz stronę ustawień"));
     }
 
     #[test]
@@ -3771,7 +4347,7 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(app.search_matches().is_empty());
         assert_eq!(app.active_search_match(), None);
-        assert!(app.status_message.contains("Zakończono wyszukiwanie"));
+        assert!(app.status_message.contains("Search ended"));
     }
 
     #[test]
@@ -3801,7 +4377,7 @@ mod tests {
         // Toggle reader mode: Menu link disappears, form input + submit remain.
         app.handle_key(key(KeyCode::Char('r')));
         assert!(app.reader_mode());
-        assert!(app.status_message.contains("włączony"));
+        assert!(app.status_message.contains("enabled"));
         app.ensure_layout(60);
         assert_eq!(app.current_layout().unwrap().targets.len(), 2);
 
@@ -3829,7 +4405,7 @@ mod tests {
             .push_history_page(sample_page("https://example.com/no-reader", "Brak"));
         app.handle_key(key(KeyCode::Char('r')));
         assert!(app.reader_mode());
-        assert!(app.status_message.contains("pokazano pełną stronę"));
+        assert!(app.status_message.contains("showing full page"));
         assert!(!app.ensure_layout(60).unwrap().lines.is_empty());
     }
 
@@ -3972,21 +4548,24 @@ mod tests {
         // Press 'c' -> asks for confirmation; 'n' cancels.
         app.handle_key(key(KeyCode::Char('c')));
         assert_eq!(app.mode, Mode::Confirming);
-        assert!(app.status_message.contains("[t/n]"));
+        assert!(app.status_message.contains("[y/n]"));
+        // In English mode, 't' does not confirm.
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(app.mode, Mode::Confirming);
         app.handle_key(key(KeyCode::Char('n')));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(storage::load_history(&history_path).unwrap().len(), 1);
 
-        // Press 'c' then 't' -> clears history on disk and refreshes page.
+        // Press 'c' then 'y' -> clears history on disk and refreshes page.
         app.handle_key(key(KeyCode::Char('c')));
-        app.handle_key(key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         assert!(storage::load_history(&history_path).unwrap().is_empty());
 
         // Corrupted file at startup -> visible error and NOT overwritten on new visits.
         fs::write(&history_path, b"corrupt-json").unwrap();
         let mut app2 = App::new(Arc::new(DummyEngine)).with_history_path(history_path.clone());
-        assert!(app2.status_message.contains("Uszkodzony plik historii"));
+        assert!(app2.status_message.contains("Corrupted history file"));
         let tab2_id = app2.tab().id;
         app2.tab_mut().active_request_id = Some(1);
         app2.tx
@@ -4127,8 +4706,8 @@ mod tests {
         assert!(app.status_message.contains("doc.pdf"));
         assert!(app.status_message.contains("4 B"));
 
-        // Confirm with 't' -> downloads to temp dir.
-        app.handle_key(key(KeyCode::Char('t')));
+        // Confirm with 'y' (English default) -> downloads to temp dir.
+        app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         let deadline = Instant::now() + Duration::from_secs(3);
         while app.active_download.is_some() && Instant::now() < deadline {
@@ -4136,10 +4715,10 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(app.active_download.is_none());
-        assert!(app.status_message.contains("Pobrano:"));
+        assert!(app.status_message.contains("Downloaded:"));
         assert_eq!(fs::read(tmp.path().join("doc.pdf")).unwrap(), b"PDF!");
 
-        // Trigger slow download via LoadOutcome::Download, confirm 't', then cancel with 'X'.
+        // Trigger slow download via LoadOutcome::Download, confirm 'y', then cancel with 'X'.
         let slow_offer = DownloadOffer {
             url: Url::parse(&format!("http://{addr}/slow.bin")).unwrap(),
             filename: "slow.bin".into(),
@@ -4148,7 +4727,7 @@ mod tests {
         };
         app.prompt_download(slow_offer);
         assert_eq!(app.mode, Mode::Confirming);
-        app.handle_key(key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('y')));
         assert!(app.active_download.is_some());
 
         thread::sleep(Duration::from_millis(40));
@@ -4159,7 +4738,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(app.active_download.is_none());
-        assert!(app.status_message.contains("Anulowano pobieranie"));
+        assert!(app.status_message.contains("Download cancelled"));
         assert!(!tmp.path().join("slow.bin").exists());
 
         let _ = server.join();
@@ -4431,8 +5010,8 @@ mod tests {
         app.tx.send(msg).unwrap();
         app.poll_loads();
 
-        assert!(app.status_message.contains("Strona zmieniła się"));
-        assert!(app.status_message.contains("odświeżono widok"));
+        assert!(app.status_message.contains("Page changed"));
+        assert!(app.status_message.contains("view refreshed"));
         assert_eq!(app.current_page().unwrap().snapshot_id, Some(8));
 
         // 3. Opening and closing a second tab closes its JS context.
@@ -4446,6 +5025,130 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(*js_engine.closed_tabs.lock().unwrap(), vec![second_tab_id]);
+    }
+
+    #[test]
+    fn settings_page_switches_language_live_validates_search_persists_and_respects_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+
+        let term_env = TermEnv {
+            term: Some("xterm-256color".to_owned()),
+            term_program: None,
+            colorterm: None,
+            kitty_window_id: false,
+            ssh: false,
+            display: false,
+            wayland: false,
+        };
+        let mut app = App::new(Arc::new(DummyEngine));
+        app.configure_settings(
+            Settings::default(),
+            Some(cfg_path.clone()),
+            None,
+            CliOverrides {
+                video_mode: Some(VideoMode::Sixel),
+                image_mode: None,
+                js_mode: false,
+            },
+            term_env.clone(),
+        );
+
+        // Open settings page with 'S'.
+        app.handle_key(key(KeyCode::Char('S')));
+        assert_eq!(app.current_page().unwrap().url.as_str(), SETTINGS_PAGE_URL);
+        assert_eq!(app.current_page().unwrap().title, "Settings");
+        app.ensure_layout(80);
+
+        // Target #1 is Language -> switch EN -> PL live without restart.
+        app.handle_key(key(KeyCode::Char('1')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.language(), Language::Pl);
+        assert_eq!(app.current_page().unwrap().title, "Ustawienia");
+        assert_eq!(settings::load_settings(&cfg_path).unwrap().language, Language::Pl);
+
+        // Polish confirmation uses t/n, not y/n.
+        app.prompt_download(DownloadOffer {
+            url: Url::parse("https://example.com/a.bin").unwrap(),
+            filename: "a.bin".into(),
+            content_length: Some(10),
+            content_type: "application/octet-stream".into(),
+        });
+        assert_eq!(app.mode, Mode::Confirming);
+        assert!(app.status_message.contains("[t/n]"));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Confirming);
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Target #2 is Search engine -> invalid template rejected, valid template saved.
+        app.ensure_layout(80);
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::EditingField);
+        app.handle_key(key(KeyCode::Delete));
+        for ch in "javascript:alert({})".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.status_message.contains("Błąd:"));
+        assert_eq!(
+            app.settings().search_template,
+            net::DEFAULT_SEARCH_TEMPLATE
+        );
+
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Delete));
+        for ch in "https://search.example/?q={}".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.settings().search_template,
+            "https://search.example/?q={}"
+        );
+
+        // Target #4 is Mouse capture -> toggles immediately.
+        app.ensure_layout(80);
+        assert!(app.mouse_capture);
+        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.mouse_capture);
+        assert!(!settings::load_settings(&cfg_path).unwrap().mouse_capture);
+
+        // Target #5 is Default JS mode -> applies to new tabs.
+        app.ensure_layout(80);
+        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.settings().default_js_mode);
+
+        // Target #6 is Video mode -> saved as drm, but CLI override (--video sixel) still wins.
+        app.ensure_layout(80);
+        app.handle_key(key(KeyCode::Char('6')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.settings().video_mode, Some(VideoMode::Drm));
+        assert_eq!(app.effective_video_mode(), VideoMode::Sixel);
+
+        // Corrupted config file -> visible error and never overwritten.
+        fs::write(&cfg_path, b"corrupt{").unwrap();
+        let err = settings::load_settings(&cfg_path).unwrap_err();
+        let mut app2 = App::new(Arc::new(DummyEngine));
+        app2.configure_settings(
+            Settings::default(),
+            None,
+            Some(err),
+            CliOverrides::default(),
+            term_env,
+        );
+        assert!(app2.status_message.contains("Corrupted settings file"));
+        app2.handle_key(key(KeyCode::Char('S')));
+        app2.ensure_layout(80);
+        app2.handle_key(key(KeyCode::Char('1')));
+        app2.handle_key(key(KeyCode::Enter));
+        assert_eq!(app2.language(), Language::En);
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "corrupt{");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use reqwest::redirect::Policy;
 use url::{Url, form_urlencoded};
 
 use crate::engine::{FormMethod, FormRequest};
+use crate::i18n::Language;
 use crate::sanitize::sanitize_inline;
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -23,8 +24,8 @@ pub(crate) const MAX_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB after decompr
 pub const MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB streaming download cap
 const DOWNLOAD_CHUNK_BYTES: usize = 16 * 1024;
 const META_CHARSET_PRESCAN_BYTES: usize = 1024;
-const DEFAULT_SEARCH_TEMPLATE: &str = "https://lite.duckduckgo.com/lite/?q={}";
-const SEARCH_ENV_VAR: &str = "TERMWEB_SEARCH";
+pub const DEFAULT_SEARCH_TEMPLATE: &str = "https://lite.duckduckgo.com/lite/?q={}";
+pub const SEARCH_ENV_VAR: &str = "TERMWEB_SEARCH";
 
 static COOKIE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -58,99 +59,146 @@ pub enum NetError {
     Io(io::Error),
 }
 
-impl fmt::Display for NetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            NetError::InvalidUrl(msg) => {
-                write!(f, "Nieprawidłowy adres URL: {}", sanitize_inline(msg))
+impl NetError {
+    pub fn localized(&self, lang: Language) -> String {
+        match (lang, self) {
+            (Language::En, NetError::InvalidUrl(msg)) => {
+                format!("Invalid URL: {}", sanitize_inline(msg))
             }
-            NetError::UnsupportedScheme(scheme) => {
-                write!(f, "Nieobsługiwany schemat URL: {}", sanitize_inline(scheme))
+            (Language::Pl, NetError::InvalidUrl(msg)) => {
+                format!("Nieprawidłowy adres URL: {}", sanitize_inline(msg))
             }
-            NetError::Http(msg) => write!(f, "Błąd sieci: {}", sanitize_inline(msg)),
-            NetError::HttpStatus { status, url } => {
-                write!(
-                    f,
-                    "Serwer zwrócił kod HTTP {status} dla {}",
-                    sanitize_inline(url.as_str())
-                )
+            (Language::En, NetError::UnsupportedScheme(scheme)) => {
+                format!("Unsupported URL scheme: {}", sanitize_inline(scheme))
             }
-            NetError::TooManyRedirects => {
-                write!(f, "Przekroczono limit przekierowań ({MAX_REDIRECTS})")
+            (Language::Pl, NetError::UnsupportedScheme(scheme)) => {
+                format!("Nieobsługiwany schemat URL: {}", sanitize_inline(scheme))
             }
-            NetError::CrossOriginPostRedirect { from, to } => write!(
-                f,
+            (Language::En, NetError::Http(msg)) => {
+                format!("Network error: {}", sanitize_inline(msg))
+            }
+            (Language::Pl, NetError::Http(msg)) => {
+                format!("Błąd sieci: {}", sanitize_inline(msg))
+            }
+            (Language::En, NetError::HttpStatus { status, url }) => format!(
+                "Server returned HTTP {status} for {}",
+                sanitize_inline(url.as_str())
+            ),
+            (Language::Pl, NetError::HttpStatus { status, url }) => format!(
+                "Serwer zwrócił kod HTTP {status} dla {}",
+                sanitize_inline(url.as_str())
+            ),
+            (Language::En, NetError::TooManyRedirects) => {
+                format!("Too many redirects (limit {MAX_REDIRECTS})")
+            }
+            (Language::Pl, NetError::TooManyRedirects) => {
+                format!("Przekroczono limit przekierowań ({MAX_REDIRECTS})")
+            }
+            (Language::En, NetError::CrossOriginPostRedirect { from, to }) => format!(
+                "Refused cross-origin POST redirect (307/308): {} -> {}",
+                sanitize_inline(from),
+                sanitize_inline(to)
+            ),
+            (Language::Pl, NetError::CrossOriginPostRedirect { from, to }) => format!(
                 "Odmówiono przekierowania POST (307/308) z treścią na inny origin: {} -> {}",
                 sanitize_inline(from),
                 sanitize_inline(to)
             ),
-            NetError::InsecurePasswordRedirect(to) => write!(
-                f,
+            (Language::En, NetError::InsecurePasswordRedirect(to)) => format!(
+                "Refused to send password form over unencrypted HTTP ({})",
+                sanitize_inline(to)
+            ),
+            (Language::Pl, NetError::InsecurePasswordRedirect(to)) => format!(
                 "Odmówiono wysłania formularza z hasłem przez nieszyfrowane HTTP ({})",
                 sanitize_inline(to)
             ),
-            NetError::DuckDuckGoChallenge => {
-                write!(
-                    f,
-                    "DuckDuckGo wymaga weryfikacji (HTTP 202) — spróbuj później lub wpisz adres strony"
-                )
+            (Language::En, NetError::DuckDuckGoChallenge) => {
+                "DuckDuckGo requires verification (HTTP 202) — try again later or enter a URL"
+                    .to_owned()
             }
-            NetError::InvalidSearchTemplate(msg) => {
-                write!(
-                    f,
-                    "Nieprawidłowy szablon wyszukiwarki ({SEARCH_ENV_VAR}): {}",
-                    sanitize_inline(msg)
-                )
+            (Language::Pl, NetError::DuckDuckGoChallenge) => {
+                "DuckDuckGo wymaga weryfikacji (HTTP 202) — spróbuj później lub wpisz adres strony"
+                    .to_owned()
             }
-            NetError::UnsupportedContentType(ct) => {
-                write!(f, "Nieobsługiwany typ treści: {}", sanitize_inline(ct))
-            }
-            NetError::DownloadRequired(offer) => {
-                write!(
-                    f,
-                    "Plik do pobrania: {}",
-                    sanitize_inline(&offer.filename)
-                )
-            }
-            NetError::DownloadCancelled => {
-                write!(f, "Anulowano pobieranie")
-            }
-            NetError::DownloadTooLarge { limit_bytes } => {
-                write!(
-                    f,
-                    "Plik przekracza limit rozmiaru pobierania ({})",
-                    format_byte_size(*limit_bytes)
-                )
-            }
-            NetError::NoDownloadDir => write!(
-                f,
-                "Nie można ustalić katalogu pobierania (brak XDG_DOWNLOAD_DIR i HOME)"
+            (Language::En, NetError::InvalidSearchTemplate(msg)) => format!(
+                "Invalid search template: {}",
+                sanitize_inline(msg)
             ),
-            NetError::ResponseTooLarge { limit_bytes } => {
-                write!(
-                    f,
-                    "Odpowiedź przekracza limit rozmiaru ({} MiB)",
-                    limit_bytes / (1024 * 1024)
-                )
+            (Language::Pl, NetError::InvalidSearchTemplate(msg)) => format!(
+                "Nieprawidłowy szablon wyszukiwarki: {}",
+                sanitize_inline(msg)
+            ),
+            (Language::En, NetError::UnsupportedContentType(ct)) => {
+                format!("Unsupported content type: {}", sanitize_inline(ct))
             }
-            NetError::NoDataDir => write!(
-                f,
+            (Language::Pl, NetError::UnsupportedContentType(ct)) => {
+                format!("Nieobsługiwany typ treści: {}", sanitize_inline(ct))
+            }
+            (Language::En, NetError::DownloadRequired(offer)) => {
+                format!("File to download: {}", sanitize_inline(&offer.filename))
+            }
+            (Language::Pl, NetError::DownloadRequired(offer)) => {
+                format!("Plik do pobrania: {}", sanitize_inline(&offer.filename))
+            }
+            (Language::En, NetError::DownloadCancelled) => "Download cancelled".to_owned(),
+            (Language::Pl, NetError::DownloadCancelled) => "Anulowano pobieranie".to_owned(),
+            (Language::En, NetError::DownloadTooLarge { limit_bytes }) => format!(
+                "File exceeds download size limit ({})",
+                format_byte_size(*limit_bytes)
+            ),
+            (Language::Pl, NetError::DownloadTooLarge { limit_bytes }) => format!(
+                "Plik przekracza limit rozmiaru pobierania ({})",
+                format_byte_size(*limit_bytes)
+            ),
+            (Language::En, NetError::NoDownloadDir) => {
+                "Cannot determine download directory (XDG_DOWNLOAD_DIR and HOME are unset)"
+                    .to_owned()
+            }
+            (Language::Pl, NetError::NoDownloadDir) => {
+                "Nie można ustalić katalogu pobierania (brak XDG_DOWNLOAD_DIR i HOME)".to_owned()
+            }
+            (Language::En, NetError::ResponseTooLarge { limit_bytes }) => format!(
+                "Response exceeds size limit ({} MiB)",
+                limit_bytes / (1024 * 1024)
+            ),
+            (Language::Pl, NetError::ResponseTooLarge { limit_bytes }) => format!(
+                "Odpowiedź przekracza limit rozmiaru ({} MiB)",
+                limit_bytes / (1024 * 1024)
+            ),
+            (Language::En, NetError::NoDataDir) => {
+                "Cannot determine data directory for cookies (XDG_DATA_HOME and HOME are unset)"
+                    .to_owned()
+            }
+            (Language::Pl, NetError::NoDataDir) => {
                 "Nie można ustalić katalogu danych dla cookies (brak XDG_DATA_HOME i HOME)"
+                    .to_owned()
+            }
+            (Language::En, NetError::CorruptedCookies { path, detail }) => format!(
+                "Corrupted cookies file ({}): {}",
+                sanitize_inline(&path.display().to_string()),
+                sanitize_inline(detail)
             ),
-            NetError::CorruptedCookies { path, detail } => write!(
-                f,
+            (Language::Pl, NetError::CorruptedCookies { path, detail }) => format!(
                 "Uszkodzony plik cookies ({}): {}",
                 sanitize_inline(&path.display().to_string()),
                 sanitize_inline(detail)
             ),
-            NetError::Io(err) => {
-                write!(
-                    f,
+            (Language::En, NetError::Io(err)) => {
+                format!("I/O error: {}", sanitize_inline(&err.to_string()))
+            }
+            (Language::Pl, NetError::Io(err)) => {
+                format!(
                     "Błąd operacji wejścia/wyjścia: {}",
                     sanitize_inline(&err.to_string())
                 )
             }
         }
+    }
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.localized(Language::En))
     }
 }
 
@@ -1140,12 +1188,15 @@ pub fn parse_user_url(input: &str) -> Result<Url, NetError> {
 
 /// Parses address-bar input: treats URLs as addresses and plain queries as searches.
 ///
-/// Uses `TERMWEB_SEARCH` (template containing `{}`) when set, otherwise defaults to
-/// DuckDuckGo Lite (`https://lite.duckduckgo.com/lite/?q={}`).
-pub fn parse_address_or_search(input: &str) -> Result<Url, NetError> {
+/// Uses `TERMWEB_SEARCH` (template containing `{}`) when set, otherwise `default_template`
+/// (from saved settings), otherwise DuckDuckGo Lite.
+pub fn parse_address_or_search_with_default(
+    input: &str,
+    default_template: Option<&str>,
+) -> Result<Url, NetError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Err(NetError::InvalidUrl("pusty adres".to_string()));
+        return Err(NetError::InvalidUrl("empty address".to_string()));
     }
 
     if has_scheme_separator(trimmed)
@@ -1157,11 +1208,16 @@ pub fn parse_address_or_search(input: &str) -> Result<Url, NetError> {
 
     match env::var(SEARCH_ENV_VAR) {
         Ok(template) => build_search_url(trimmed, Some(&template)),
-        Err(env::VarError::NotPresent) => build_search_url(trimmed, None),
+        Err(env::VarError::NotPresent) => build_search_url(trimmed, default_template),
         Err(env::VarError::NotUnicode(_)) => Err(NetError::InvalidSearchTemplate(
-            "wartość nie jest poprawnym UTF-8".to_string(),
+            "value is not valid UTF-8".to_string(),
         )),
     }
+}
+
+/// Validates a search URL template (must contain `{}`, be a valid `http`/`https` URL with host).
+pub fn validate_search_template(template: &str) -> Result<(), NetError> {
+    build_search_url("test", Some(template)).map(|_| ())
 }
 
 /// Pure version of [`parse_address_or_search`] that accepts an explicit search template
@@ -1578,7 +1634,11 @@ mod tests {
 
         let err = check_response_status(202, &ddg_lite).unwrap_err();
         assert!(matches!(err, NetError::DuckDuckGoChallenge));
-        assert!(err.to_string().contains("DuckDuckGo wymaga weryfikacji"));
+        assert!(err.to_string().contains("DuckDuckGo requires verification"));
+        assert!(
+            err.localized(Language::Pl)
+                .contains("DuckDuckGo wymaga weryfikacji")
+        );
 
         assert!(matches!(
             check_response_status(202, &ddg_root),

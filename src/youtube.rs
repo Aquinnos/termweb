@@ -6,6 +6,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::engine::{Block, Page, Span};
+use crate::i18n::{self, Language};
 use crate::sanitize::sanitize_inline;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,40 +29,62 @@ pub enum YoutubeError {
     Parse(String),
 }
 
+impl YoutubeError {
+    pub fn localized(&self, lang: Language) -> String {
+        match (lang, self) {
+            (Language::En, YoutubeError::EmptyQuery) => {
+                "YouTube search query cannot be empty".to_owned()
+            }
+            (Language::Pl, YoutubeError::EmptyQuery) => {
+                "Zapytanie wyszukiwania YouTube nie może być puste".to_owned()
+            }
+            (Language::En, YoutubeError::YtDlpNotFound) => "yt-dlp not found in PATH".to_owned(),
+            (Language::Pl, YoutubeError::YtDlpNotFound) => {
+                "Nie znaleziono programu yt-dlp w PATH".to_owned()
+            }
+            (Language::En, YoutubeError::Io(err)) => format!(
+                "Failed to launch yt-dlp: {}",
+                sanitize_inline(&err.to_string())
+            ),
+            (Language::Pl, YoutubeError::Io(err)) => format!(
+                "Nie udało się uruchomić yt-dlp: {}",
+                sanitize_inline(&err.to_string())
+            ),
+            (Language::En, YoutubeError::CommandFailed { code, detail }) => {
+                let mut msg = match code {
+                    Some(c) => format!("yt-dlp exited with error (code {c})"),
+                    None => "yt-dlp was terminated by signal".to_owned(),
+                };
+                if let Some(line) = detail {
+                    msg.push_str(&format!(": {line}"));
+                }
+                msg
+            }
+            (Language::Pl, YoutubeError::CommandFailed { code, detail }) => {
+                let mut msg = match code {
+                    Some(c) => format!("yt-dlp zakończył się błędem (kod {c})"),
+                    None => "yt-dlp został przerwany sygnałem".to_owned(),
+                };
+                if let Some(line) = detail {
+                    msg.push_str(&format!(": {line}"));
+                }
+                msg
+            }
+            (Language::En, YoutubeError::Parse(msg)) => format!(
+                "Failed to parse yt-dlp output: {}",
+                sanitize_inline(msg)
+            ),
+            (Language::Pl, YoutubeError::Parse(msg)) => format!(
+                "Nie udało się odczytać wyników z yt-dlp: {}",
+                sanitize_inline(msg)
+            ),
+        }
+    }
+}
+
 impl fmt::Display for YoutubeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            YoutubeError::EmptyQuery => {
-                write!(f, "Zapytanie wyszukiwania YouTube nie może być puste")
-            }
-            YoutubeError::YtDlpNotFound => {
-                write!(f, "Nie znaleziono programu yt-dlp w PATH")
-            }
-            YoutubeError::Io(err) => {
-                write!(
-                    f,
-                    "Nie udało się uruchomić yt-dlp: {}",
-                    sanitize_inline(&err.to_string())
-                )
-            }
-            YoutubeError::CommandFailed { code, detail } => {
-                match code {
-                    Some(c) => write!(f, "yt-dlp zakończył się błędem (kod {c})")?,
-                    None => write!(f, "yt-dlp został przerwany sygnałem")?,
-                }
-                if let Some(line) = detail {
-                    write!(f, ": {line}")?;
-                }
-                Ok(())
-            }
-            YoutubeError::Parse(msg) => {
-                write!(
-                    f,
-                    "Nie udało się odczytać wyników z yt-dlp: {}",
-                    sanitize_inline(msg)
-                )
-            }
-        }
+        write!(f, "{}", self.localized(Language::En))
     }
 }
 
@@ -145,7 +168,8 @@ pub fn is_youtube_video_url(url: &Url) -> bool {
 
 /// Builds a regular [`Page`] from YouTube search results so link numbering,
 /// Tab navigation, and browser history work out of the box.
-pub fn build_results_page(query: &str, videos: &[Video]) -> Page {
+pub fn build_results_page(query: &str, videos: &[Video], lang: Language) -> Page {
+    let t = i18n::strings(lang);
     let clean_query = sanitize_inline(query.trim());
     let title = format!("YouTube: {clean_query}");
     let url = Url::parse_with_params(
@@ -162,7 +186,7 @@ pub fn build_results_page(query: &str, videos: &[Video]) -> Page {
 
     if videos.is_empty() {
         blocks.push(Block::Paragraph(vec![Span::Text(
-            "Brak wyników wyszukiwania.".to_owned(),
+            t.yt_no_results.to_owned(),
         )]));
     } else {
         for (idx, video) in videos.iter().enumerate() {
@@ -463,7 +487,7 @@ mod tests {
             },
         ];
 
-        let page = build_results_page("rust", &videos);
+        let page = build_results_page("rust", &videos, Language::En);
         assert_eq!(page.title, "YouTube: rust");
         assert_eq!(page.url.as_str(), "https://www.youtube.com/results?search_query=rust");
         assert_eq!(page.blocks.len(), 4);
@@ -509,7 +533,7 @@ mod tests {
             }
         );
 
-        let empty_page = build_results_page("nothing", &[]);
+        let empty_page = build_results_page("nothing", &[], Language::En);
         assert_eq!(empty_page.blocks.len(), 2);
     }
 

@@ -15,7 +15,9 @@ use tungstenite::{Message, WebSocket};
 use url::{Host, Url};
 
 use crate::engine::static_html::parse_html_with_js_snapshot;
-use crate::engine::{Engine, EngineError, FormRequest, JsAction, JsInteractionOutcome, Page};
+use crate::engine::{
+    Engine, EngineError, FormError, FormRequest, JsAction, JsInteractionOutcome, Page,
+};
 use crate::net::{MAX_BODY_BYTES, NetError, REQUEST_TIMEOUT};
 
 const FIREFOX_BINARIES: &[&str] = &[
@@ -232,32 +234,32 @@ fn build_locate_element_script() -> String {
 {JS_DOM_HELPERS}
   const snap = globalThis.__twSnapshot;
   if (!snap || snap.id !== snapshotId) {{
-    return "stale:strona uległa zmianie";
+    return "stale:page changed";
   }}
   const entry = snap.map.get(domId);
   if (!entry || !entry.el) {{
-    return "stale:nie znaleziono elementu";
+    return "stale:element not found";
   }}
   const el = entry.el;
   if (!el.isConnected) {{
-    return "stale:element zniknął ze strony";
+    return "stale:element disappeared from page";
   }}
   if (isHiddenEl(el)) {{
-    return "stale:element nie jest już widoczny";
+    return "stale:element is no longer visible";
   }}
   if (isDisabledEl(el)) {{
-    return "stale:element jest nieaktywny";
+    return "stale:element is disabled";
   }}
   const currentFp = computeFingerprint(el);
   if (!fingerprintsMatch(entry.fp, currentFp)) {{
-    return "stale:element zmienił swoją treść lub funkcję";
+    return "stale:element changed its content or role";
   }}
   if (typeof el.scrollIntoView === "function") {{
     el.scrollIntoView({{ block: "center", inline: "center", behavior: "instant" }});
   }}
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) {{
-    return "stale:element nie ma widocznego obszaru";
+    return "stale:element has no visible area";
   }}
   return el;
 }}"#
@@ -374,7 +376,7 @@ impl FirefoxEngine {
 
     fn start_session(&self) -> Result<FirefoxSession, EngineError> {
         if self.is_shutting_down() {
-            return Err(EngineError::Browser("Przeglądarka jest zamykana".to_string()));
+            return Err(EngineError::FirefoxShuttingDown);
         }
 
         let profile_dir = create_private_profile_dir()?;
@@ -390,7 +392,7 @@ impl FirefoxEngine {
                 kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(EngineError::Browser("Przeglądarka jest zamykana".to_string()));
+                return Err(EngineError::FirefoxShuttingDown);
             }
             lc.child_pid = Some(pid);
             lc.profile_dir = Some(profile_dir.path().to_path_buf());
@@ -403,7 +405,7 @@ impl FirefoxEngine {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(EngineError::Browser(
-                    "Nie udało się przechwycić wyjścia błędów Firefoksa".to_string(),
+                    "Failed to capture Firefox stderr".to_string(),
                 ));
             }
         };
@@ -486,10 +488,10 @@ impl Engine for FirefoxEngine {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| EngineError::Browser("Wewnętrzny błąd blokady Firefoksa".to_string()))?;
+            .map_err(|_| EngineError::Browser("Internal Firefox lock error".to_string()))?;
 
         if self.is_shutting_down() {
-            return Err(EngineError::Browser("Przeglądarka jest zamykana".to_string()));
+            return Err(EngineError::FirefoxShuttingDown);
         }
 
         if guard.is_none() {
@@ -521,22 +523,18 @@ impl Engine for FirefoxEngine {
         let mut guard = self
             .state
             .lock()
-            .map_err(|_| EngineError::Browser("Wewnętrzny błąd blokady Firefoksa".to_string()))?;
+            .map_err(|_| EngineError::Browser("Internal Firefox lock error".to_string()))?;
 
         if self.is_shutting_down() {
-            return Err(EngineError::Browser("Przeglądarka jest zamykana".to_string()));
+            return Err(EngineError::FirefoxShuttingDown);
         }
 
         let Some(session) = guard.as_mut() else {
-            return Err(EngineError::Browser(
-                "Brak aktywnej sesji Firefoksa — przeładuj stronę".to_string(),
-            ));
+            return Err(EngineError::FirefoxNoSession);
         };
 
         let Some(ctx) = session.contexts.get(&tab_id).cloned() else {
-            return Err(EngineError::Browser(
-                "Brak aktywnego kontekstu karty — przeładuj stronę".to_string(),
-            ));
+            return Err(EngineError::FirefoxNoTabContext);
         };
 
         let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -579,14 +577,18 @@ impl Engine for FirefoxEngine {
     }
 
     fn submit(&self, _request: &FormRequest) -> Result<Page, EngineError> {
-        Err(EngineError::Form(
-            "Wysyłanie formularzy przez HTTP nie jest używane w trybie Firefox (JS)".to_string(),
-        ))
+        Err(EngineError::Form(FormError::HttpSubmitDisabledInJs))
     }
 }
 
 fn should_reset_session(err: &EngineError) -> bool {
-    matches!(err, EngineError::Browser(_))
+    matches!(
+        err,
+        EngineError::Browser(_)
+            | EngineError::FirefoxClosed
+            | EngineError::FirefoxTimeout(_)
+            | EngineError::FirefoxShuttingDown
+    )
 }
 
 fn ensure_tab_context(
@@ -974,9 +976,7 @@ fn perform_type_text(
         Err(err) if is_password => {
             // Never allow any error detail to risk leaking password input.
             let _ = err;
-            Err(EngineError::Browser(
-                "Błąd wpisywania hasła w polu formularza".to_string(),
-            ))
+            Err(EngineError::FirefoxPasswordInput)
         }
         Err(err) => Err(err),
     }
@@ -1015,9 +1015,7 @@ fn perform_select_option(
 
     let status = extract_eval_string(&result)?;
     if status != "ok" {
-        return Err(EngineError::Form(
-            "Wybrana opcja nie istnieje już na liście".to_string(),
-        ));
+        return Err(EngineError::Form(FormError::OptionNotFound));
     }
     Ok(())
 }
@@ -1090,9 +1088,7 @@ fn wait_after_interaction(
                 }
                 Ok(Message::Pong(_)) | Ok(Message::Binary(_)) | Ok(Message::Frame(_)) => {}
                 Ok(Message::Close(_)) => {
-                    return Err(EngineError::Browser(
-                        "Firefox zamknął połączenie WebDriver BiDi".to_string(),
-                    ));
+                    return Err(EngineError::FirefoxClosed);
                 }
                 Err(tungstenite::Error::Io(ref err))
                     if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
@@ -1312,9 +1308,7 @@ fn send_bidi_command(
             return Err(EngineError::Browser("Przerwano ładowanie przy zamykaniu".to_string()));
         }
         if Instant::now() >= deadline {
-            return Err(EngineError::Browser(format!(
-                "Przekroczono limit czasu oczekiwania na Firefox ({method})"
-            )));
+            return Err(EngineError::FirefoxTimeout(method.to_owned()));
         }
 
         match session.ws.read() {
@@ -1439,9 +1433,7 @@ fn spawn_firefox(profile_path: &std::path::Path) -> Result<Child, EngineError> {
         }
     }
 
-    Err(EngineError::Browser(
-        "Nie znaleziono przeglądarki Firefox (firefox ani firefox-esr) w PATH".to_string(),
-    ))
+    Err(EngineError::FirefoxNotFound)
 }
 
 fn wait_for_bidi_endpoint(
@@ -1701,7 +1693,7 @@ mod tests {
     }
 
     #[test]
-    fn submit_returns_clear_polish_unsupported_error() {
+    fn submit_returns_clear_localized_unsupported_error() {
         let engine = FirefoxEngine::new();
         let req = FormRequest {
             method: crate::engine::FormMethod::Post,
@@ -1711,7 +1703,11 @@ mod tests {
             has_password: false,
         };
         let err = engine.submit(&req).unwrap_err();
-        assert!(err.to_string().contains("nie jest używane"));
+        assert!(err.to_string().contains("not used in Firefox"));
+        assert!(
+            err.localized(crate::i18n::Language::Pl)
+                .contains("nie jest używane")
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod static_html;
 use std::fmt;
 use url::{Url, form_urlencoded};
 
+use crate::i18n::Language;
 use crate::net::NetError;
 use crate::sanitize::sanitize_inline;
 
@@ -121,6 +122,7 @@ pub enum Block {
     },
     Table(Table),
     Rule,
+    EmptyNotice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,23 +197,150 @@ impl Page {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormError {
+    SubmitNotSupported,
+    MultipartUnsupported,
+    FileUploadUnsupported,
+    InsecurePasswordSubmit,
+    OptionNotFound,
+    HttpSubmitDisabledInJs,
+}
+
+impl FormError {
+    pub fn localized(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, FormError::SubmitNotSupported) => {
+                "Form submission is not supported by this engine"
+            }
+            (Language::Pl, FormError::SubmitNotSupported) => {
+                "Wysyłanie formularzy nie jest obsługiwane przez ten silnik"
+            }
+            (Language::En, FormError::MultipartUnsupported) => {
+                "multipart/form-data forms are not supported"
+            }
+            (Language::Pl, FormError::MultipartUnsupported) => {
+                "Formularze multipart/form-data nie są obsługiwane"
+            }
+            (Language::En, FormError::FileUploadUnsupported) => {
+                "File uploads in forms are not supported"
+            }
+            (Language::Pl, FormError::FileUploadUnsupported) => {
+                "Wysyłanie plików w formularzach nie jest obsługiwane"
+            }
+            (Language::En, FormError::InsecurePasswordSubmit) => {
+                "For security reasons, password forms cannot be submitted over HTTP"
+            }
+            (Language::Pl, FormError::InsecurePasswordSubmit) => {
+                "Ze względów bezpieczeństwa formularz z hasłem nie może być wysłany przez HTTP"
+            }
+            (Language::En, FormError::OptionNotFound) => {
+                "Selected option no longer exists in the list"
+            }
+            (Language::Pl, FormError::OptionNotFound) => {
+                "Wybrana opcja nie istnieje już na liście"
+            }
+            (Language::En, FormError::HttpSubmitDisabledInJs) => {
+                "HTTP form submission is not used in Firefox (JS) mode"
+            }
+            (Language::Pl, FormError::HttpSubmitDisabledInJs) => {
+                "Wysyłanie formularzy przez HTTP nie jest używane w trybie Firefox (JS)"
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum EngineError {
     Net(NetError),
     Browser(String),
-    Form(String),
+    FirefoxNotFound,
+    FirefoxShuttingDown,
+    FirefoxNoSession,
+    FirefoxNoTabContext,
+    FirefoxClosed,
+    FirefoxTimeout(String),
+    FirefoxPasswordInput,
+    JsInteractionUnsupported,
+    Form(FormError),
     #[allow(dead_code)] // Reserved for engine-specific parse errors.
     Parse(String),
 }
 
+impl EngineError {
+    pub fn localized(&self, lang: Language) -> String {
+        match (lang, self) {
+            (_, EngineError::Net(err)) => err.localized(lang),
+            (_, EngineError::Browser(msg)) => format!("Firefox: {}", sanitize_inline(msg)),
+            (Language::En, EngineError::FirefoxNotFound) => {
+                "Firefox: browser not found (firefox or firefox-esr) in PATH".to_owned()
+            }
+            (Language::Pl, EngineError::FirefoxNotFound) => {
+                "Firefox: nie znaleziono przeglądarki Firefox (firefox ani firefox-esr) w PATH"
+                    .to_owned()
+            }
+            (Language::En, EngineError::FirefoxShuttingDown) => {
+                "Firefox: browser is shutting down".to_owned()
+            }
+            (Language::Pl, EngineError::FirefoxShuttingDown) => {
+                "Firefox: przeglądarka jest zamykana".to_owned()
+            }
+            (Language::En, EngineError::FirefoxNoSession) => {
+                "Firefox: no active session — reload the page".to_owned()
+            }
+            (Language::Pl, EngineError::FirefoxNoSession) => {
+                "Firefox: brak aktywnej sesji — przeładuj stronę".to_owned()
+            }
+            (Language::En, EngineError::FirefoxNoTabContext) => {
+                "Firefox: no active tab context — reload the page".to_owned()
+            }
+            (Language::Pl, EngineError::FirefoxNoTabContext) => {
+                "Firefox: brak aktywnego kontekstu karty — przeładuj stronę".to_owned()
+            }
+            (Language::En, EngineError::FirefoxClosed) => {
+                "Firefox: WebDriver BiDi connection closed".to_owned()
+            }
+            (Language::Pl, EngineError::FirefoxClosed) => {
+                "Firefox: zamknięto połączenie WebDriver BiDi".to_owned()
+            }
+            (Language::En, EngineError::FirefoxTimeout(detail)) => {
+                format!("Firefox: timed out ({})", sanitize_inline(detail))
+            }
+            (Language::Pl, EngineError::FirefoxTimeout(detail)) => {
+                format!(
+                    "Firefox: przekroczono limit czasu ({})",
+                    sanitize_inline(detail)
+                )
+            }
+            (Language::En, EngineError::FirefoxPasswordInput) => {
+                "Firefox: failed to type password into form field".to_owned()
+            }
+            (Language::Pl, EngineError::FirefoxPasswordInput) => {
+                "Firefox: błąd wpisywania hasła w polu formularza".to_owned()
+            }
+            (Language::En, EngineError::JsInteractionUnsupported) => {
+                "Firefox: JS interaction is not supported by this engine".to_owned()
+            }
+            (Language::Pl, EngineError::JsInteractionUnsupported) => {
+                "Firefox: interakcja w trybie JS nie jest obsługiwana przez ten silnik".to_owned()
+            }
+            (Language::En, EngineError::Form(err)) => format!("Form: {}", err.localized(lang)),
+            (Language::Pl, EngineError::Form(err)) => {
+                format!("Formularz: {}", err.localized(lang))
+            }
+            (Language::En, EngineError::Parse(msg)) => {
+                format!("Page parse error: {}", sanitize_inline(msg))
+            }
+            (Language::Pl, EngineError::Parse(msg)) => {
+                format!("Błąd parsowania strony: {}", sanitize_inline(msg))
+            }
+        }
+    }
+}
+
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            EngineError::Net(err) => write!(f, "{err}"),
-            EngineError::Browser(msg) => write!(f, "Firefox: {}", sanitize_inline(msg)),
-            EngineError::Form(msg) => write!(f, "Formularz: {}", sanitize_inline(msg)),
-            EngineError::Parse(msg) => write!(f, "Błąd parsowania strony: {}", sanitize_inline(msg)),
-        }
+        write!(f, "{}", self.localized(Language::En))
     }
 }
 
@@ -231,9 +360,7 @@ pub trait Engine: Send + Sync {
     }
 
     fn submit(&self, _request: &FormRequest) -> Result<Page, EngineError> {
-        Err(EngineError::Form(
-            "Wysyłanie formularzy nie jest obsługiwane przez ten silnik".to_string(),
-        ))
+        Err(EngineError::Form(FormError::SubmitNotSupported))
     }
 
     fn interact(
@@ -242,9 +369,7 @@ pub trait Engine: Send + Sync {
         _snapshot_id: u64,
         _action: &JsAction,
     ) -> Result<JsInteractionOutcome, EngineError> {
-        Err(EngineError::Browser(
-            "Interakcja w trybie JS nie jest obsługiwana przez ten silnik".to_string(),
-        ))
+        Err(EngineError::JsInteractionUnsupported)
     }
 
     fn close_tab(&self, _tab_id: u64) {}
@@ -268,9 +393,7 @@ pub fn build_form_request(
     }
 
     if form.enctype == FormEnctype::Multipart {
-        return Err(EngineError::Form(
-            "Formularze multipart/form-data nie są obsługiwane".to_string(),
-        ));
+        return Err(EngineError::Form(FormError::MultipartUnsupported));
     }
 
     if form
@@ -278,9 +401,7 @@ pub fn build_form_request(
         .iter()
         .any(|f| !f.disabled && matches!(f.kind, FieldKind::File))
     {
-        return Err(EngineError::Form(
-            "Wysyłanie plików w formularzach nie jest obsługiwane".to_string(),
-        ));
+        return Err(EngineError::Form(FormError::FileUploadUnsupported));
     }
 
     let has_password = form
@@ -289,10 +410,7 @@ pub fn build_form_request(
         .any(|f| !f.disabled && matches!(f.kind, FieldKind::Password));
 
     if has_password && form.action.scheme() != "https" {
-        return Err(EngineError::Form(
-            "Ze względów bezpieczeństwa formularz z hasłem nie może być wysłany przez HTTP"
-                .to_string(),
-        ));
+        return Err(EngineError::Form(FormError::InsecurePasswordSubmit));
     }
 
     let mut serializer = form_urlencoded::Serializer::new(String::new());
@@ -497,7 +615,8 @@ mod tests {
             }],
         };
         let err = build_form_request(&file_form, None, &sample_source()).unwrap_err();
-        assert!(err.to_string().contains("plików"));
+        assert!(err.to_string().contains("File uploads"));
+        assert!(err.localized(Language::Pl).contains("plików"));
 
         let insecure_pw = Form {
             method: FormMethod::Post,
@@ -506,7 +625,7 @@ mod tests {
             is_implicit: false,
             fields: vec![Field {
                 name: "pw".into(),
-                label: "Hasło".into(),
+                label: "Password".into(),
                 value: "secret".into(),
                 kind: FieldKind::Password,
                 disabled: false,

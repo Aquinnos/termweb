@@ -13,6 +13,7 @@ use ratatui_image::sliced::SlicedProtocol;
 use ratatui_image::{FilterType, FontSize, Resize};
 use url::Url;
 
+use crate::i18n::Language;
 use crate::media::TermEnv;
 use crate::net::HttpClient;
 use crate::sanitize::sanitize_inline;
@@ -40,8 +41,57 @@ pub enum ImageMode {
     Sixel,
 }
 
+impl ImageMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImageMode::Auto => "auto",
+            ImageMode::On => "on",
+            ImageMode::Off => "off",
+            ImageMode::Kitty => "kitty",
+            ImageMode::Iterm2 => "iterm2",
+            ImageMode::Sixel => "sixel",
+        }
+    }
+
+    pub fn all() -> &'static [ImageMode] {
+        &[
+            ImageMode::Auto,
+            ImageMode::On,
+            ImageMode::Off,
+            ImageMode::Kitty,
+            ImageMode::Iterm2,
+            ImageMode::Sixel,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidImageMode(pub String);
+
+impl InvalidImageMode {
+    pub fn localized(&self, lang: Language) -> String {
+        let val = sanitize_inline(&self.0);
+        match lang {
+            Language::En => format!(
+                "Unknown image mode: {val} (allowed: auto, on, off, kitty, iterm2, sixel)"
+            ),
+            Language::Pl => format!(
+                "Nieznany tryb obrazków: {val} (dozwolone: auto, on, off, kitty, iterm2, sixel)"
+            ),
+        }
+    }
+}
+
+impl fmt::Display for InvalidImageMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.localized(Language::En))
+    }
+}
+
+impl std::error::Error for InvalidImageMode {}
+
 impl FromStr for ImageMode {
-    type Err = String;
+    type Err = InvalidImageMode;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -51,12 +101,15 @@ impl FromStr for ImageMode {
             "kitty" => Ok(ImageMode::Kitty),
             "iterm2" => Ok(ImageMode::Iterm2),
             "sixel" => Ok(ImageMode::Sixel),
-            other => Err(format!(
-                "Nieznany tryb obrazków: {} (dozwolone: auto, on, off, kitty, iterm2, sixel)",
-                sanitize_inline(other)
-            )),
+            other => Err(InvalidImageMode(other.to_owned())),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageToggleError {
+    DisabledByFlag,
+    NotSupported,
 }
 
 #[derive(Debug)]
@@ -327,18 +380,23 @@ impl ImageManager {
         self.picker.as_ref().is_some_and(Picker::tmux_detected)
     }
 
-    pub fn toggle(&mut self) -> Result<bool, &'static str> {
+    pub fn toggle(&mut self) -> Result<bool, ImageToggleError> {
         if self.disabled_by_flag {
-            return Err("Obrazki w treści są wyłączone (--images off).");
+            return Err(ImageToggleError::DisabledByFlag);
         }
         if self.picker.is_none() {
-            return Err("Terminal nie obsługuje grafiki (użyj --images kitty|iterm2|sixel).");
+            return Err(ImageToggleError::NotSupported);
         }
         self.enabled = !self.enabled;
         if !self.enabled {
             self.invalidate_transmissions();
         }
         Ok(self.enabled)
+    }
+
+    pub fn disable(&mut self) {
+        self.enabled = false;
+        self.invalidate_transmissions();
     }
 
     /// Invalidates all encoded protocols so Kitty images will be freshly re-transmitted

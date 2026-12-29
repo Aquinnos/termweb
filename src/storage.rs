@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::engine::{Block, Page, Span};
+use crate::i18n::{self, Language};
 use crate::sanitize::sanitize_inline;
 
 pub const BOOKMARKS_PAGE_URL: &str = "termweb://bookmarks";
@@ -29,43 +30,75 @@ pub struct HistoryRecord {
     pub url: Url,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageKind {
+    Bookmarks,
+    History,
+}
+
+impl StorageKind {
+    fn localized(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, StorageKind::Bookmarks) => "bookmarks",
+            (Language::En, StorageKind::History) => "history",
+            (Language::Pl, StorageKind::Bookmarks) => "zakładek",
+            (Language::Pl, StorageKind::History) => "historii",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum StorageError {
     NoDataDir,
     Io {
-        kind: &'static str,
+        kind: StorageKind,
         err: io::Error,
     },
     Corrupted {
-        kind: &'static str,
+        kind: StorageKind,
         path: PathBuf,
         detail: String,
     },
 }
 
-impl fmt::Display for StorageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StorageError::NoDataDir => {
-                write!(
-                    f,
-                    "Nie można ustalić katalogu danych (brak XDG_DATA_HOME i HOME)"
-                )
+impl StorageError {
+    pub fn localized(&self, lang: Language) -> String {
+        match (lang, self) {
+            (Language::En, StorageError::NoDataDir) => {
+                "Cannot determine data directory (XDG_DATA_HOME and HOME are unset)".to_owned()
             }
-            StorageError::Io { kind, err } => {
-                write!(
-                    f,
-                    "Błąd zapisu/odczytu {kind}: {}",
-                    sanitize_inline(&err.to_string())
-                )
+            (Language::Pl, StorageError::NoDataDir) => {
+                "Nie można ustalić katalogu danych (brak XDG_DATA_HOME i HOME)".to_owned()
             }
-            StorageError::Corrupted { kind, path, detail } => write!(
-                f,
-                "Uszkodzony plik {kind} ({}): {}",
+            (Language::En, StorageError::Io { kind, err }) => format!(
+                "Failed to read/write {}: {}",
+                kind.localized(lang),
+                sanitize_inline(&err.to_string())
+            ),
+            (Language::Pl, StorageError::Io { kind, err }) => format!(
+                "Błąd zapisu/odczytu {}: {}",
+                kind.localized(lang),
+                sanitize_inline(&err.to_string())
+            ),
+            (Language::En, StorageError::Corrupted { kind, path, detail }) => format!(
+                "Corrupted {} file ({}): {}",
+                kind.localized(lang),
+                sanitize_inline(&path.display().to_string()),
+                sanitize_inline(detail)
+            ),
+            (Language::Pl, StorageError::Corrupted { kind, path, detail }) => format!(
+                "Uszkodzony plik {} ({}): {}",
+                kind.localized(lang),
                 sanitize_inline(&path.display().to_string()),
                 sanitize_inline(detail)
             ),
         }
+    }
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.localized(Language::En))
     }
 }
 
@@ -107,7 +140,7 @@ pub fn strip_url_userinfo(url: &Url) -> Url {
 /// or non-http(s) URL is returned as `StorageError::Corrupted` rather than
 /// silently resetting the file.
 pub fn load_bookmarks(path: &Path) -> Result<Vec<Bookmark>, StorageError> {
-    let pairs = load_url_records(path, "zakładek", false)?;
+    let pairs = load_url_records(path, StorageKind::Bookmarks, false)?;
     Ok(pairs
         .into_iter()
         .map(|(title, url)| Bookmark { title, url })
@@ -120,7 +153,7 @@ pub fn load_bookmarks(path: &Path) -> Result<Vec<Bookmark>, StorageError> {
 /// or non-http(s) URL is returned as `StorageError::Corrupted` rather than
 /// silently resetting the file.
 pub fn load_history(path: &Path) -> Result<Vec<HistoryRecord>, StorageError> {
-    let pairs = load_url_records(path, "historii", true)?;
+    let pairs = load_url_records(path, StorageKind::History, true)?;
     Ok(pairs
         .into_iter()
         .map(|(title, url)| HistoryRecord { title, url })
@@ -129,7 +162,7 @@ pub fn load_history(path: &Path) -> Result<Vec<HistoryRecord>, StorageError> {
 
 fn load_url_records(
     path: &Path,
-    kind: &'static str,
+    kind: StorageKind,
     strip_userinfo: bool,
 ) -> Result<Vec<(String, Url)>, StorageError> {
     let bytes = match fs::read(path) {
@@ -223,7 +256,7 @@ pub fn save_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<(), Storage
             })
         })
         .collect();
-    save_json_atomic(path, "zakładek", ".bookmarks.tmp", &payload)
+    save_json_atomic(path, StorageKind::Bookmarks, ".bookmarks.tmp", &payload)
 }
 
 /// Atomically writes persistent history entries to `path` with mode `0600` on Unix,
@@ -241,12 +274,12 @@ pub fn save_history(path: &Path, entries: &[HistoryRecord]) -> Result<(), Storag
             })
         })
         .collect();
-    save_json_atomic(path, "historii", ".history.tmp", &payload)
+    save_json_atomic(path, StorageKind::History, ".history.tmp", &payload)
 }
 
 fn save_json_atomic(
     path: &Path,
-    kind: &'static str,
+    kind: StorageKind,
     tmp_prefix: &str,
     payload: &[Value],
 ) -> Result<(), StorageError> {
@@ -330,21 +363,22 @@ pub fn record_history_visit(entries: &mut Vec<HistoryRecord>, url: &Url, raw_tit
 }
 
 /// Builds a regular [`Page`] displaying persistent browsing history as normal links.
-pub fn build_history_page(entries: &[HistoryRecord]) -> Page {
+pub fn build_history_page(entries: &[HistoryRecord], lang: Language) -> Page {
+    let t = i18n::strings(lang);
     let url = Url::parse(HISTORY_PAGE_URL).expect("valid static history URL");
     let mut blocks = Vec::with_capacity(entries.len() + 2);
     blocks.push(Block::Heading {
         level: 1,
-        spans: vec![Span::Text("Historia".to_owned())],
+        spans: vec![Span::Text(t.history_title.to_owned())],
     });
 
     if entries.is_empty() {
         blocks.push(Block::Paragraph(vec![Span::Text(
-            "Brak zapisanej historii.".to_owned(),
+            t.history_empty.to_owned(),
         )]));
     } else {
         blocks.push(Block::Paragraph(vec![Span::Text(
-            "Enter otwiera stronę; 'c' czyści historię (wymaga potwierdzenia).".to_owned(),
+            t.history_hint.to_owned(),
         )]));
         for (idx, item) in entries.iter().enumerate() {
             let label = format!(
@@ -365,7 +399,7 @@ pub fn build_history_page(entries: &[HistoryRecord]) -> Page {
 
     Page {
         url,
-        title: "Historia".to_owned(),
+        title: t.history_title.to_owned(),
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
@@ -374,21 +408,22 @@ pub fn build_history_page(entries: &[HistoryRecord]) -> Page {
 }
 
 /// Builds a regular [`Page`] displaying all saved bookmarks as normal links.
-pub fn build_bookmarks_page(bookmarks: &[Bookmark]) -> Page {
+pub fn build_bookmarks_page(bookmarks: &[Bookmark], lang: Language) -> Page {
+    let t = i18n::strings(lang);
     let url = Url::parse(BOOKMARKS_PAGE_URL).expect("valid static bookmarks URL");
     let mut blocks = Vec::with_capacity(bookmarks.len() + 2);
     blocks.push(Block::Heading {
         level: 1,
-        spans: vec![Span::Text("Zakładki".to_owned())],
+        spans: vec![Span::Text(t.bookmarks_title.to_owned())],
     });
 
     if bookmarks.is_empty() {
         blocks.push(Block::Paragraph(vec![Span::Text(
-            "Brak zakładek. Wciśnij 'b' na dowolnej stronie, aby ją zapisać.".to_owned(),
+            t.bookmarks_empty.to_owned(),
         )]));
     } else {
         blocks.push(Block::Paragraph(vec![Span::Text(
-            "Enter otwiera zakładkę; 'd' na wybranym linku usuwa zakładkę.".to_owned(),
+            t.bookmarks_hint.to_owned(),
         )]));
         for (idx, bm) in bookmarks.iter().enumerate() {
             let label = format!(
@@ -409,7 +444,7 @@ pub fn build_bookmarks_page(bookmarks: &[Bookmark]) -> Page {
 
     Page {
         url,
-        title: "Zakładki".to_owned(),
+        title: t.bookmarks_title.to_owned(),
         blocks,
         reader_blocks: None,
         forms: Vec::new(),
@@ -524,9 +559,9 @@ mod tests {
             title: "Rust".to_owned(),
             url: Url::parse("https://www.rust-lang.org/").unwrap(),
         }];
-        let page = build_bookmarks_page(&items);
+        let page = build_bookmarks_page(&items, Language::En);
         assert_eq!(page.url.as_str(), BOOKMARKS_PAGE_URL);
-        assert_eq!(page.title, "Zakładki");
+        assert_eq!(page.title, "Bookmarks");
         assert!(page.blocks.iter().any(|b| matches!(
             b,
             Block::ListItem { spans, .. }
@@ -582,14 +617,15 @@ mod tests {
         let loaded = load_history(&path).unwrap();
         assert_eq!(loaded.len(), MAX_HISTORY_ENTRIES);
 
-        let page = build_history_page(&loaded[..2]);
+        let page = build_history_page(&loaded[..2], Language::Pl);
         assert_eq!(page.url.as_str(), HISTORY_PAGE_URL);
         assert_eq!(page.title, "Historia");
 
-        // Corrupted history file returns error with Polish message and is not wiped.
+        // Corrupted history file returns error and is not wiped.
         fs::write(&path, b"not-json").unwrap();
         let err = load_history(&path).unwrap_err();
-        assert!(err.to_string().contains("Uszkodzony plik historii"));
+        assert!(err.localized(Language::Pl).contains("Uszkodzony plik historii"));
+        assert!(err.localized(Language::En).contains("Corrupted history file"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "not-json");
 
         let _ = fs::remove_dir_all(&dir);

@@ -1,0 +1,107 @@
+.TH TERMWEB 1 "2026-12-29" "termweb 0.1.0" "User Commands"
+.SH NAME
+termweb \- web browser for the terminal
+.SH SYNOPSIS
+.B termweb
+.RI [ options ]
+.RI [ URL " | " "search query" ]
+.SH DESCRIPTION
+.B termweb
+shows web pages in the terminal, with tabs, forms, tables, bookmarks and
+history. YouTube and images are handled by
+.BR mpv (1).
+JavaScript pages can be loaded through a headless Firefox.
+.SH OPTIONS
+.TP
+.BI \-\-video " drm|kitty|sixel|tct"
+Video output mode for mpv.
+.TP
+.BI \-\-images " auto|on|off|kitty|iterm2|sixel"
+Inline image rendering.
+.TP
+.B \-\-js
+Start with the Firefox JavaScript engine.
+.TP
+.BR \-h ", " \-\-help
+Print help and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.SH EXAMPLES
+.TP
+.B termweb https://news.ycombinator.com
+Open a page.
+.TP
+.B termweb rust borrow checker
+Search the web.
+.TP
+.B termweb \-\-js https://quotes.toscrape.com/js/
+Open a page that is built by JavaScript.
+.TP
+.B termweb \-\-images off https://en.wikipedia.org/wiki/Cat
+Read without pictures.
+.TP
+.B termweb \-\-video tct
+Play video as text blocks, for example over SSH.
+.TP
+.B TERMWEB_SEARCH=\(aqhttps://example.com/search?q={}\(aq termweb rust
+Use another search engine.
+.PP
+Inside the browser:
+.TP
+.B g :yt big buck bunny Enter
+Search YouTube, then type a result number and press Enter to play it.
+.TP
+.B f word Enter
+Find a word on the page.
+.B n
+and
+.B N
+move between matches.
+.SH KEYS
+.TP
+.BR g ", " /
+Edit the address.
+.BR Delete " or " Ctrl+U
+clears the field.
+.TP
+.BR 0\-9 " then " Enter
+Open a link or form field by number.
+.TP
+.BR h ", " l
+Back, forward.
+.TP
+.BR t ", " x ", " [ ", " ]
+New tab, close tab, switch tabs.
+.TP
+.BR b ", " B ", " H
+Add bookmark, list bookmarks, history.
+.TP
+.BR D ", " X
+Download the selected link, cancel the download.
+.TP
+.BR r ", " i ", " m ", " J
+Reader mode, images, mouse capture, JavaScript mode.
+.TP
+.B S
+Settings (language, search engine and more).
+.TP
+.B ?
+Full help.
+.TP
+.B q
+Quit.
+.SH FILES
+.TP
+.I ~/.config/termweb/config.json
+Settings.
+.TP
+.I ~/.local/share/termweb/
+History, bookmarks and cookies.
+.SH ENVIRONMENT
+.TP
+.B TERMWEB_SEARCH
+Search URL template containing {}.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_DOWNLOAD_DIR
+Override the default directories.

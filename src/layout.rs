@@ -3,6 +3,7 @@ use url::Url;
 
 use crate::engine::static_html::MAX_TABLE_COLS;
 use crate::engine::{Block, Field, FieldKind, Page, Span, Table};
+use crate::i18n::{self, Language};
 use crate::sanitize::{sanitize_inline, sanitize_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,18 +211,20 @@ pub fn layout_page(page: &Page, width: usize) -> PageLayout {
 
 #[cfg(test)]
 pub fn layout_page_with_reader(page: &Page, width: usize, reader_mode: bool) -> PageLayout {
-    layout_page_with_images(page, width, reader_mode, |_| None)
+    layout_page_with_images(page, width, reader_mode, Language::En, |_| None)
 }
 
 pub fn layout_page_with_images<F>(
     page: &Page,
     width: usize,
     reader_mode: bool,
+    lang: Language,
     mut image_size_fn: F,
 ) -> PageLayout
 where
     F: FnMut(&Url) -> Option<(u16, u16)>,
 {
+    let t = i18n::strings(lang);
     let max_width = width.max(1);
     let mut builder = LayoutBuilder::new(max_width, page.url.clone());
 
@@ -295,9 +298,9 @@ where
                 }
                 let number = target_index + 1;
                 let text = if clean_alt.is_empty() {
-                    format!("[obraz] [{number}]")
+                    format!("[{}] [{number}]", t.image_tag)
                 } else {
-                    format!("[obraz: {clean_alt}] [{number}]")
+                    format!("[{}: {clean_alt}] [{number}]", t.image_tag)
                 };
                 builder.push_hard_wrapped(&text, SegmentStyle::Normal, Some(target_index));
                 builder.push_blank_line();
@@ -316,9 +319,9 @@ where
                     continue;
                 }
 
-                let rendered = format_field_display(field);
+                let rendered = format_field_display(field, lang);
                 if field.disabled {
-                    let text = format!("{rendered} (nieaktywne)");
+                    let text = format!("{rendered} {}", t.field_disabled_suffix);
                     builder.push_hard_wrapped(&text, SegmentStyle::Normal, None);
                 } else {
                     let target_index = builder.register_target(
@@ -350,6 +353,11 @@ where
                 });
                 builder.push_blank_line();
             }
+            Block::EmptyNotice => {
+                let spans = vec![Span::Text(t.empty_page_notice.to_owned())];
+                builder.layout_inline(&spans, SegmentStyle::Normal, "", "");
+                builder.push_blank_line();
+            }
         }
     }
 
@@ -370,7 +378,8 @@ where
     }
 }
 
-fn format_field_display(field: &Field) -> String {
+fn format_field_display(field: &Field, lang: Language) -> String {
+    let t = i18n::strings(lang);
     let label = sanitize_inline(&field.label);
     let prefix = if label.is_empty() {
         String::new()
@@ -424,7 +433,7 @@ fn format_field_display(field: &Field) -> String {
         }
         FieldKind::Submit => {
             let text = if label.is_empty() {
-                "Wyślij".to_string()
+                t.default_submit.to_string()
             } else {
                 label
             };
@@ -432,13 +441,13 @@ fn format_field_display(field: &Field) -> String {
         }
         FieldKind::Button => {
             let text = if label.is_empty() {
-                "Przycisk".to_string()
+                t.default_button.to_string()
             } else {
                 label
             };
             format!("[[ {text} ]]")
         }
-        FieldKind::File => format!("{prefix}[plik (nieobsługiwane)]"),
+        FieldKind::File => format!("{prefix}{}", t.file_unsupported_display),
     }
 }
 
@@ -1388,7 +1397,7 @@ mod tests {
                 .iter()
                 .any(|s| s.target_index == Some(0) && s.text.contains("artykuł [1]"))
         );
-        assert_eq!(line_text(&layout.lines[2]), "[obraz: Wykres] [2]");
+        assert_eq!(line_text(&layout.lines[2]), "[image: Wykres] [2]");
         assert_eq!(layout.lines[2].segments[0].target_index, Some(1));
     }
 
@@ -1575,7 +1584,7 @@ mod tests {
             snapshot_id: None,
         };
 
-        let layout = layout_page_with_images(&page, 40, false, |url| {
+        let layout = layout_page_with_images(&page, 40, false, Language::En, |url| {
             (*url == img_url).then_some((12, 4))
         });
         assert_eq!(layout.images.len(), 1);
@@ -1583,7 +1592,7 @@ mod tests {
         assert_eq!(layout.images[0].cols, 12);
         assert_eq!(layout.images[0].rows, 4);
         assert_eq!(layout.targets[0].line, 2);
-        assert_eq!(line_text(&layout.lines[6]), "[obraz: Zdjęcie] [1]");
+        assert_eq!(line_text(&layout.lines[6]), "[image: Zdjęcie] [1]");
 
         // Clicks inside the reserved 12x4 image area hit target 0.
         assert_eq!(layout.target_at(2, 0), Some(0));

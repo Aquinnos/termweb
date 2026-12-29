@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use url::Url;
 
+use crate::i18n::Language;
 use crate::sanitize::sanitize_inline;
 use crate::youtube;
 
@@ -21,13 +22,22 @@ pub enum VideoMode {
 }
 
 impl VideoMode {
-    fn as_vo_name(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             VideoMode::Drm => "drm",
             VideoMode::Kitty => "kitty",
             VideoMode::Sixel => "sixel",
             VideoMode::Tct => "tct",
         }
+    }
+
+    pub fn all() -> &'static [VideoMode] {
+        &[
+            VideoMode::Drm,
+            VideoMode::Kitty,
+            VideoMode::Sixel,
+            VideoMode::Tct,
+        ]
     }
 }
 
@@ -90,44 +100,78 @@ pub enum MediaError {
     },
 }
 
-impl fmt::Display for MediaError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MediaError::InvalidMode(mode) => write!(
-                f,
+impl MediaError {
+    pub fn localized(&self, lang: Language) -> String {
+        match (lang, self) {
+            (Language::En, MediaError::InvalidMode(mode)) => format!(
+                "Unknown video mode: {} (allowed: drm, kitty, sixel, tct)",
+                sanitize_inline(mode)
+            ),
+            (Language::Pl, MediaError::InvalidMode(mode)) => format!(
                 "Nieznany tryb wideo: {} (dozwolone: drm, kitty, sixel, tct)",
                 sanitize_inline(mode)
             ),
-            MediaError::UnsupportedScheme(scheme) => write!(
-                f,
+            (Language::En, MediaError::UnsupportedScheme(scheme)) => format!(
+                "Unsupported media URL scheme: {} (allowed: http, https)",
+                sanitize_inline(scheme)
+            ),
+            (Language::Pl, MediaError::UnsupportedScheme(scheme)) => format!(
                 "Nieobsługiwany schemat URL dla multimediów: {} (dozwolone: http, https)",
                 sanitize_inline(scheme)
             ),
-            MediaError::MpvNotFound => {
-                write!(f, "Nie znaleziono programu mpv w PATH")
+            (Language::En, MediaError::MpvNotFound) => "mpv not found in PATH".to_owned(),
+            (Language::Pl, MediaError::MpvNotFound) => {
+                "Nie znaleziono programu mpv w PATH".to_owned()
             }
-            MediaError::Io(err) => write!(
-                f,
+            (Language::En, MediaError::Io(err)) => format!(
+                "Failed to launch mpv: {}",
+                sanitize_inline(&err.to_string())
+            ),
+            (Language::Pl, MediaError::Io(err)) => format!(
                 "Nie udało się uruchomić mpv: {}",
                 sanitize_inline(&err.to_string())
             ),
-            MediaError::MpvFailed {
-                code,
-                missing_deno_for_youtube,
-            } => {
-                match code {
-                    Some(c) => write!(f, "mpv zakończył się błędem (kod {c})")?,
-                    None => write!(f, "mpv został przerwany sygnałem")?,
-                }
+            (
+                Language::En,
+                MediaError::MpvFailed {
+                    code,
+                    missing_deno_for_youtube,
+                },
+            ) => {
+                let mut msg = match code {
+                    Some(c) => format!("mpv exited with error (code {c})"),
+                    None => "mpv was terminated by signal".to_owned(),
+                };
                 if *missing_deno_for_youtube {
-                    write!(
-                        f,
-                        ". Do odtwarzania YouTube wymagany jest deno w PATH (nie znaleziono deno)"
-                    )?;
+                    msg.push_str(". YouTube playback requires deno in PATH (deno not found)");
                 }
-                Ok(())
+                msg
+            }
+            (
+                Language::Pl,
+                MediaError::MpvFailed {
+                    code,
+                    missing_deno_for_youtube,
+                },
+            ) => {
+                let mut msg = match code {
+                    Some(c) => format!("mpv zakończył się błędem (kod {c})"),
+                    None => "mpv został przerwany sygnałem".to_owned(),
+                };
+                if *missing_deno_for_youtube {
+                    msg.push_str(
+                        ". Do odtwarzania YouTube wymagany jest deno w PATH (nie znaleziono deno)",
+                    );
+                }
+                msg
             }
         }
+    }
+}
+
+impl fmt::Display for MediaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.localized(Language::En))
     }
 }
 
@@ -158,7 +202,7 @@ pub fn build_mpv_args(
     }
 
     let mut args = Vec::with_capacity(8);
-    args.push(format!("--vo={}", mode.as_vo_name()));
+    args.push(format!("--vo={}", mode.as_str()));
     // Suppress status line and console messages so they do not corrupt tct output,
     // while keeping --terminal=yes so keyboard controls stay active.
     args.push("--really-quiet".to_owned());

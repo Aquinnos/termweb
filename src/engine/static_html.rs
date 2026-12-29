@@ -12,8 +12,6 @@ use crate::engine::{
 use crate::net::{CookieJar, HttpClient, resolve_http_url};
 use crate::sanitize::{sanitize_inline, sanitize_text};
 
-const EMPTY_PAGE_MESSAGE: &str =
-    "Nie znaleziono treści do wyświetlenia. Strona może wymagać JavaScriptu.";
 pub(crate) const MAX_TABLE_COLS: usize = 64;
 const MAX_TABLE_ROWS: usize = 1000;
 const MAX_TABLE_CELLS: usize = 20_000;
@@ -69,9 +67,7 @@ pub fn parse_plain_text(body: &str, page_url: &Url) -> Page {
     let title = sanitize_inline(page_url.as_str());
     let clean = sanitize_text(body);
     let blocks = if clean.trim().is_empty() {
-        vec![Block::Paragraph(vec![Span::Text(
-            EMPTY_PAGE_MESSAGE.to_string(),
-        )])]
+        vec![Block::EmptyNotice]
     } else {
         vec![Block::Preformatted(clean)]
     };
@@ -113,9 +109,7 @@ fn parse_html_inner(html: &str, page_url: &Url, js_snapshot: Option<u64>) -> Pag
 
     let mut blocks = walker.blocks;
     if blocks.is_empty() {
-        blocks.push(Block::Paragraph(vec![Span::Text(
-            EMPTY_PAGE_MESSAGE.to_string(),
-        )]));
+        blocks.push(Block::EmptyNotice);
     }
 
     let reader_blocks = has_meaningful_blocks(&walker.reader_blocks).then_some(walker.reader_blocks);
@@ -642,7 +636,7 @@ impl DomWalker {
                             } else if input_type == "reset" {
                                 "Reset".to_string()
                             } else {
-                                "Przycisk".to_string()
+                                String::new()
                             }
                         };
                         self.push_form_field(
@@ -752,14 +746,9 @@ impl DomWalker {
                         let label = if !value.trim().is_empty() {
                             value.trim().to_string()
                         } else if let Some(alt) = el.attr("alt") {
-                            let clean = sanitize_inline(alt).trim().to_string();
-                            if clean.is_empty() {
-                                "Wyślij".to_string()
-                            } else {
-                                clean
-                            }
+                            sanitize_inline(alt).trim().to_string()
                         } else {
-                            "Wyślij".to_string()
+                            String::new()
                         };
                         let kind = if self.active_form.is_some() {
                             FieldKind::Submit
@@ -898,13 +887,7 @@ impl DomWalker {
                     .or_else(|| el.attr("title"))
                     .map(|s| collapse_whitespace(&sanitize_inline(s)).trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        if is_submit {
-                            "Wyślij".to_string()
-                        } else {
-                            "Przycisk".to_string()
-                        }
-                    });
+                    .unwrap_or_default();
                 let field_idx = self.push_form_field(
                     form_idx,
                     Field {
@@ -1148,7 +1131,7 @@ impl DomWalker {
                     active.image_alts.push(alt);
                 } else if !alt.is_empty() {
                     self.push_inline_space();
-                    self.push_inline_text(&format!("[obraz: {alt}]"));
+                    self.push_inline_text(&format!("[img: {alt}]"));
                     self.push_inline_space();
                 }
                 None
@@ -2300,12 +2283,7 @@ mod tests {
     #[test]
     fn empty_html_produces_js_hint() {
         let page = parse_html("<html><body><script>boot()</script></body></html>", &base_url());
-        assert_eq!(
-            page.blocks,
-            vec![Block::Paragraph(vec![Span::Text(
-                EMPTY_PAGE_MESSAGE.to_string()
-            )])]
-        );
+        assert_eq!(page.blocks, vec![Block::EmptyNotice]);
     }
 
     #[test]
