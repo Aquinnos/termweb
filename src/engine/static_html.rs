@@ -7,13 +7,17 @@ use url::Url;
 
 use crate::engine::{
     Block, Engine, EngineError, Field, FieldKind, Form, FormEnctype, FormMethod, FormRequest, Page,
-    SelectOption, Span,
+    SelectOption, Span, Table, TableCell, TableRow,
 };
 use crate::net::{CookieJar, HttpClient, resolve_http_url};
 use crate::sanitize::{sanitize_inline, sanitize_text};
 
 const EMPTY_PAGE_MESSAGE: &str =
     "Nie znaleziono treści do wyświetlenia. Strona może wymagać JavaScriptu.";
+pub(crate) const MAX_TABLE_COLS: usize = 64;
+const MAX_TABLE_ROWS: usize = 1000;
+const MAX_TABLE_CELLS: usize = 20_000;
+const MAX_TABLE_SCAN_NODES: usize = 4096;
 
 pub struct StaticHtml {
     client: Arc<HttpClient>,
@@ -205,6 +209,12 @@ enum ExitAction {
     Link,
     Clickable,
     TableRow,
+    DataTable,
+    NestedTable,
+    TableCaption,
+    TableHead,
+    DataTableRow,
+    DataTableCell,
     Form,
     DisabledFieldset,
     TextArea,
@@ -230,6 +240,28 @@ struct ActiveClickable {
 struct TableRowState {
     has_cell_content: bool,
     pending_sep: bool,
+}
+
+struct ActiveTableCell {
+    is_header: bool,
+    colspan: usize,
+}
+
+struct ActiveTableRow {
+    cells: Vec<TableCell>,
+    used_cols: usize,
+    in_thead: bool,
+}
+
+struct ActiveTable {
+    caption: Option<Vec<Span>>,
+    rows: Vec<TableRow>,
+    total_cells: usize,
+    in_thead: bool,
+    in_caption: bool,
+    nested_depth: usize,
+    current_row: Option<ActiveTableRow>,
+    current_cell: Option<ActiveTableCell>,
 }
 
 struct SelectCapture {
@@ -278,6 +310,7 @@ struct DomWalker {
     pre_depth: usize,
     pre_buf: String,
     table_row_stack: Vec<TableRowState>,
+    active_table: Option<ActiveTable>,
 }
 
 impl DomWalker {
@@ -314,6 +347,7 @@ impl DomWalker {
             pre_depth: 0,
             pre_buf: String::new(),
             table_row_stack: Vec::new(),
+            active_table: None,
         }
     }
 
@@ -329,7 +363,8 @@ impl DomWalker {
     }
 
     fn can_flush_inline_at_reader_boundary(&self) -> bool {
-        self.table_row_stack.is_empty()
+        self.active_table.is_none()
+            && self.table_row_stack.is_empty()
             && self.pre_depth == 0
             && self.textarea_capture.is_none()
             && self.select_capture.is_none()
@@ -380,7 +415,8 @@ impl DomWalker {
                             )));
                         }
 
-                        if let Some(action) = self.enter_element(&tag, el) {
+                        if let Some(action) = self.enter_element(&tag, el, ElementRef::wrap(node_ref))
+                        {
                             stack.push(WalkStep::Exit(action));
                         }
 
@@ -480,7 +516,12 @@ impl DomWalker {
         field_idx
     }
 
-    fn enter_element(&mut self, tag: &str, el: &scraper::node::Element) -> Option<ExitAction> {
+    fn enter_element(
+        &mut self,
+        tag: &str,
+        el: &scraper::node::Element,
+        el_ref: Option<ElementRef<'_>>,
+    ) -> Option<ExitAction> {
         // Inside <select>, only handle <option>.
         if let Some(ref mut sel) = self.select_capture {
             if tag == "option" {
@@ -498,6 +539,28 @@ impl DomWalker {
         // Inside <textarea> or <button type="submit">, ignore inner tags (capture text only).
         if self.textarea_capture.is_some() || self.button_capture.is_some() {
             return None;
+        }
+
+        // Inside a structured data table, handle table tags and keep inner block elements inline.
+        if self.active_table.is_some() {
+            return self.enter_data_table_element(tag, el);
+        }
+
+        if tag == "table"
+            && el_ref.is_some_and(is_data_table)
+        {
+            self.flush_inline_as_default();
+            self.active_table = Some(ActiveTable {
+                caption: None,
+                rows: Vec::new(),
+                total_cells: 0,
+                in_thead: false,
+                in_caption: false,
+                nested_depth: 0,
+                current_row: None,
+                current_cell: None,
+            });
+            return Some(ExitAction::DataTable);
         }
 
         match tag {
@@ -986,6 +1049,130 @@ impl DomWalker {
         }
     }
 
+    fn enter_data_table_element(
+        &mut self,
+        tag: &str,
+        el: &scraper::node::Element,
+    ) -> Option<ExitAction> {
+        let tbl = self.active_table.as_mut()?;
+
+        if tag == "table" {
+            tbl.nested_depth += 1;
+            return Some(ExitAction::NestedTable);
+        }
+
+        if tbl.nested_depth == 0 {
+            match tag {
+                "caption" => {
+                    if tbl.caption.is_none() && tbl.current_cell.is_none() && !tbl.in_caption {
+                        self.inline_buf.clear();
+                        tbl.in_caption = true;
+                        return Some(ExitAction::TableCaption);
+                    }
+                    return None;
+                }
+                "thead" => {
+                    tbl.in_thead = true;
+                    return Some(ExitAction::TableHead);
+                }
+                "tr" => {
+                    if tbl.current_row.is_none()
+                        && tbl.rows.len() < MAX_TABLE_ROWS
+                        && tbl.total_cells < MAX_TABLE_CELLS
+                    {
+                        tbl.current_row = Some(ActiveTableRow {
+                            cells: Vec::new(),
+                            used_cols: 0,
+                            in_thead: tbl.in_thead,
+                        });
+                        return Some(ExitAction::DataTableRow);
+                    }
+                    return None;
+                }
+                "td" | "th" => {
+                    let can_add = tbl.total_cells < MAX_TABLE_CELLS
+                        && tbl.current_cell.is_none()
+                        && tbl
+                            .current_row
+                            .as_ref()
+                            .is_some_and(|r| r.used_cols < MAX_TABLE_COLS);
+                    if can_add {
+                        let used = tbl.current_row.as_ref().map_or(0, |r| r.used_cols);
+                        let colspan = parse_colspan(el).min(MAX_TABLE_COLS - used);
+                        self.inline_buf.clear();
+                        tbl.current_cell = Some(ActiveTableCell {
+                            is_header: tag == "th",
+                            colspan,
+                        });
+                        return Some(ExitAction::DataTableCell);
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        } else if matches!(tag, "tr" | "td" | "th") {
+            self.push_inline_space();
+            return Some(ExitAction::TableBlockSpace);
+        }
+
+        // Only process inline/cell content when actually inside a cell or caption.
+        if tbl.current_cell.is_none() && !tbl.in_caption {
+            return None;
+        }
+
+        match tag {
+            "a" => {
+                let url = if self.js_snapshot.is_some()
+                    && el.attr("data-termweb-clickable") == Some("1")
+                {
+                    None
+                } else {
+                    el.attr("href")
+                        .and_then(|href| resolve_http_url(&self.base_url, href))
+                };
+                self.link_stack.push(ActiveLink {
+                    url,
+                    has_text: false,
+                    image_alts: Vec::new(),
+                });
+                Some(ExitAction::Link)
+            }
+            "img" => {
+                let alt = el
+                    .attr("alt")
+                    .map(sanitize_inline)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if let Some(active) = self.link_stack.iter_mut().rev().find(|l| l.url.is_some()) {
+                    active.image_alts.push(alt);
+                } else if !alt.is_empty() {
+                    self.push_inline_space();
+                    self.push_inline_text(&format!("[obraz: {alt}]"));
+                    self.push_inline_space();
+                }
+                None
+            }
+            "br" | "hr" => {
+                self.push_inline_space();
+                None
+            }
+            "li" => {
+                if !self.inline_buf.is_empty() {
+                    self.push_separator(" • ");
+                }
+                Some(ExitAction::TableBlockSpace)
+            }
+            "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "nav"
+            | "aside" | "blockquote" | "figcaption" | "dt" | "dd" | "address" | "h1" | "h2"
+            | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "pre" | "form" => {
+                self.push_inline_space();
+                Some(ExitAction::TableBlockSpace)
+            }
+            _ => None,
+        }
+    }
+
     fn exit_element(&mut self, action: ExitAction) {
         match action {
             ExitAction::FlushInline => self.flush_inline_as_default(),
@@ -1067,6 +1254,7 @@ impl DomWalker {
                     && let Some(url) = link.url
                     && !link.has_text
                     && !link.image_alts.is_empty()
+                    && self.in_capturable_inline_context()
                 {
                     let label = link
                         .image_alts
@@ -1084,6 +1272,7 @@ impl DomWalker {
                 if let Some(clickable) = self.clickable_stack.pop()
                     && !clickable.has_text
                     && !clickable.fallback_label.is_empty()
+                    && self.in_capturable_inline_context()
                 {
                     self.flush_pending_table_sep();
                     self.inline_buf.push(Span::Clickable {
@@ -1100,6 +1289,67 @@ impl DomWalker {
                 let spans = self.take_trimmed_spans();
                 if !spans.is_empty() {
                     self.push_block(Block::Paragraph(spans));
+                }
+            }
+            ExitAction::NestedTable => {
+                if let Some(ref mut tbl) = self.active_table {
+                    tbl.nested_depth = tbl.nested_depth.saturating_sub(1);
+                }
+            }
+            ExitAction::TableCaption => {
+                let spans = self.take_trimmed_spans();
+                if let Some(ref mut tbl) = self.active_table {
+                    tbl.in_caption = false;
+                    if !spans.is_empty() && tbl.caption.is_none() {
+                        tbl.caption = Some(spans);
+                    }
+                }
+            }
+            ExitAction::TableHead => {
+                if let Some(ref mut tbl) = self.active_table {
+                    tbl.in_thead = false;
+                }
+            }
+            ExitAction::DataTableCell => {
+                let spans = self.take_trimmed_spans();
+                if let Some(ref mut tbl) = self.active_table
+                    && let Some(cell) = tbl.current_cell.take()
+                    && let Some(ref mut row) = tbl.current_row
+                {
+                    row.used_cols += cell.colspan;
+                    tbl.total_cells += 1;
+                    row.cells.push(TableCell {
+                        spans,
+                        is_header: cell.is_header,
+                        colspan: cell.colspan,
+                    });
+                }
+            }
+            ExitAction::DataTableRow => {
+                if let Some(ref mut tbl) = self.active_table
+                    && let Some(row) = tbl.current_row.take()
+                    && row.cells.iter().any(|c| !c.spans.is_empty())
+                {
+                    let is_header = row.in_thead
+                        || row
+                            .cells
+                            .iter()
+                            .filter(|c| !c.spans.is_empty())
+                            .all(|c| c.is_header);
+                    tbl.rows.push(TableRow {
+                        cells: row.cells,
+                        is_header,
+                    });
+                }
+            }
+            ExitAction::DataTable => {
+                if let Some(tbl) = self.active_table.take()
+                    && (!tbl.rows.is_empty() || tbl.caption.is_some())
+                {
+                    self.push_block(Block::Table(Table {
+                        caption: tbl.caption,
+                        rows: tbl.rows,
+                    }));
                 }
             }
             ExitAction::RestoreReaderState(prev_inc, prev_exc) => {
@@ -1162,8 +1412,15 @@ impl DomWalker {
         }
     }
 
+    fn in_capturable_inline_context(&self) -> bool {
+        match &self.active_table {
+            Some(tbl) => tbl.current_cell.is_some() || tbl.in_caption,
+            None => true,
+        }
+    }
+
     fn push_inline_text(&mut self, text: &str) {
-        if text.is_empty() {
+        if text.is_empty() || !self.in_capturable_inline_context() {
             return;
         }
 
@@ -1490,6 +1747,149 @@ fn has_meaningful_blocks(blocks: &[Block]) -> bool {
     blocks.iter().any(|b| !matches!(b, Block::Rule))
 }
 
+fn parse_colspan(el: &scraper::node::Element) -> usize {
+    el.attr("colspan")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+        .min(MAX_TABLE_COLS)
+}
+
+/// Classifies whether an HTML `<table>` is a structured data table vs. a page-layout table.
+///
+/// Uses a bounded iterative scan so hostile or deeply nested tables cannot hang parsing.
+fn is_data_table(table_el: ElementRef<'_>) -> bool {
+    let el = table_el.value();
+    if has_any_aria_role(el, &["presentation", "none"]) {
+        return false;
+    }
+    let border_zero = el.attr("border").is_some_and(|b| b.trim() == "0");
+
+    let mut has_caption = false;
+    let mut has_thead_or_tfoot = false;
+    let mut has_th = false;
+    let mut has_nested_table = false;
+    let mut non_empty_rows = 0usize;
+    let mut multi_cell_rows = 0usize;
+    let mut max_cols = 0usize;
+    let mut visited = 0usize;
+
+    // Collect direct section containers and rows (iteratively).
+    let mut row_nodes = Vec::new();
+    for child in table_el.children() {
+        let Some(child_el) = child.value().as_element() else {
+            continue;
+        };
+        let tag = child_el.name().to_ascii_lowercase();
+        if should_skip_element(&tag, child_el) {
+            continue;
+        }
+        match tag.as_str() {
+            "caption" => has_caption = true,
+            "thead" | "tfoot" => {
+                has_thead_or_tfoot = true;
+                for sub in child.children() {
+                    if let Some(sub_el) = sub.value().as_element()
+                        && sub_el.name().eq_ignore_ascii_case("tr")
+                        && !should_skip_element("tr", sub_el)
+                    {
+                        row_nodes.push(sub);
+                    }
+                }
+            }
+            "tbody" => {
+                for sub in child.children() {
+                    if let Some(sub_el) = sub.value().as_element()
+                        && sub_el.name().eq_ignore_ascii_case("tr")
+                        && !should_skip_element("tr", sub_el)
+                    {
+                        row_nodes.push(sub);
+                    }
+                }
+            }
+            "tr" => row_nodes.push(child),
+            _ => {}
+        }
+    }
+
+    for tr in row_nodes {
+        if visited >= MAX_TABLE_SCAN_NODES {
+            break;
+        }
+        let mut cell_count = 0usize;
+        let mut row_cols = 0usize;
+
+        for cell in tr.children() {
+            let Some(cell_el) = cell.value().as_element() else {
+                continue;
+            };
+            let cell_tag = cell_el.name().to_ascii_lowercase();
+            if !matches!(cell_tag.as_str(), "td" | "th") || should_skip_element(&cell_tag, cell_el)
+            {
+                continue;
+            }
+            if cell_tag == "th" {
+                has_th = true;
+            }
+            cell_count += 1;
+            row_cols = row_cols.saturating_add(parse_colspan(cell_el)).min(MAX_TABLE_COLS);
+
+            // Bounded iterative scan inside the cell for nested tables or interactive form controls.
+            let mut stack: Vec<_> = cell.children().collect();
+            while let Some(node) = stack.pop() {
+                if visited >= MAX_TABLE_SCAN_NODES {
+                    break;
+                }
+                visited += 1;
+                let Some(inner_el) = node.value().as_element() else {
+                    continue;
+                };
+                let inner_tag = inner_el.name().to_ascii_lowercase();
+                if should_skip_element(&inner_tag, inner_el) {
+                    continue;
+                }
+                if inner_tag == "table" {
+                    has_nested_table = true;
+                    continue;
+                }
+                if matches!(inner_tag.as_str(), "select" | "textarea" | "button")
+                    || (inner_tag == "input"
+                        && !inner_el
+                            .attr("type")
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden")))
+                {
+                    return false;
+                }
+                for grand in node.children() {
+                    stack.push(grand);
+                }
+            }
+        }
+
+        if cell_count > 0 {
+            non_empty_rows += 1;
+            if cell_count >= 2 {
+                multi_cell_rows += 1;
+            }
+            max_cols = max_cols.max(row_cols);
+        }
+    }
+
+    if non_empty_rows < 2 || max_cols < 2 || multi_cell_rows == 0 {
+        return false;
+    }
+
+    let strong_data_signal = has_th || has_caption || has_thead_or_tfoot;
+    if has_nested_table && !strong_data_signal {
+        return false;
+    }
+    if border_zero && !strong_data_signal {
+        return false;
+    }
+
+    true
+}
+
 fn should_skip_element(tag: &str, el: &scraper::node::Element) -> bool {
     if el.attr("hidden").is_some() {
         return true;
@@ -1699,9 +2099,9 @@ mod tests {
     }
 
     #[test]
-    fn renders_table_rows_as_separate_blocks() {
+    fn renders_layout_table_rows_as_separate_blocks() {
         let html = r#"
-        <table>
+        <table border="0">
           <tr><td>1.</td><td><a href="https://news.ycombinator.com">HN</a></td></tr>
           <tr><td>2.</td><td>Second item</td></tr>
         </table>
@@ -1723,6 +2123,102 @@ mod tests {
             page.blocks[1],
             Block::Paragraph(vec![Span::Text("2. | Second item".to_string())])
         );
+    }
+
+    #[test]
+    fn parses_data_tables_with_caption_headers_colspan_and_nested_content() {
+        let html = r#"
+        <html><body>
+          <main>
+            <table class="wikitable">
+              <caption>Ludność Polski</caption>
+              <tr><th colspan="2">Podsumowanie</th></tr>
+              <tr><th>Rok</th><th>Liczba</th></tr>
+              <tr>
+                <td>1978</td>
+                <td><a href="/wiki/1978">35 061 000</a></td>
+              </tr>
+              <tr>
+                <td>2024</td>
+                <td><table><tr><td>37 mln</td><td>szac.</td></tr></table></td>
+              </tr>
+            </table>
+            <table role="presentation">
+              <tr><th>Ignorowana</th><th>Ramka</th></tr>
+              <tr><td>A</td><td>B</td></tr>
+            </table>
+            <table>
+              <tr><td>Login</td><td><input type="text" name="u"></td></tr>
+              <tr><td>Hasło</td><td><input type="password" name="p"></td></tr>
+            </table>
+          </main>
+        </body></html>
+        "#;
+
+        let page = parse_html(html, &base_url());
+        let tables: Vec<&Table> = page
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Table(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        // Only the wikitable is a data table; role=presentation and form-layout tables are not.
+        assert_eq!(tables.len(), 1);
+        let t = tables[0];
+        assert_eq!(t.caption, Some(vec![Span::Text("Ludność Polski".into())]));
+        assert_eq!(t.rows.len(), 4);
+        assert!(t.rows[0].is_header);
+        assert_eq!(t.rows[0].cells[0].colspan, 2);
+        assert!(t.rows[1].is_header);
+        assert!(!t.rows[2].is_header);
+        assert_eq!(
+            t.rows[2].cells[1].spans,
+            vec![Span::Link {
+                text: "35 061 000".into(),
+                url: Url::parse("https://example.com/wiki/1978").unwrap(),
+            }]
+        );
+        // Nested table inside a data table cell is flattened inline.
+        assert_eq!(
+            t.rows[3].cells[1].spans,
+            vec![Span::Text("37 mln szac.".into())]
+        );
+
+        // Data table is preserved in reader mode too.
+        let reader = page.reader_blocks.as_ref().expect("reader blocks");
+        assert!(reader.iter().any(|b| matches!(b, Block::Table(_))));
+    }
+
+    #[test]
+    fn hostile_tables_are_bounded_and_do_not_hang_or_overflow() {
+        // Huge colspan + thousands of columns + deep table nesting.
+        let mut html = String::from("<html><body><table><tr><th colspan=\"99999999\">H</th></tr><tr>");
+        for i in 0..2000 {
+            html.push_str(&format!("<td>c{i}</td>"));
+        }
+        html.push_str("</tr></table>");
+        for _ in 0..200 {
+            html.push_str("<table><tr><td>");
+        }
+        html.push_str("deep");
+        for _ in 0..200 {
+            html.push_str("</td></tr></table>");
+        }
+        html.push_str("</body></html>");
+
+        let page = parse_html(&html, &base_url());
+        let table = page
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("bounded table parsed");
+        assert_eq!(table.rows[0].cells[0].colspan, MAX_TABLE_COLS);
+        assert_eq!(table.rows[1].cells.len(), MAX_TABLE_COLS);
     }
 
     #[test]

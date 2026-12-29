@@ -468,7 +468,10 @@ fn segment_style(
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD),
         SegmentStyle::Preformatted => Style::default().fg(Color::Gray),
-        SegmentStyle::Rule => Style::default().fg(Color::DarkGray),
+        SegmentStyle::Rule | SegmentStyle::TableBorder => Style::default().fg(Color::DarkGray),
+        SegmentStyle::TableHeader => Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
     };
 
     if let Some(kind) = target_kind {

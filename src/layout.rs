@@ -1,7 +1,8 @@
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use url::Url;
 
-use crate::engine::{Block, Field, FieldKind, Page, Span};
+use crate::engine::static_html::MAX_TABLE_COLS;
+use crate::engine::{Block, Field, FieldKind, Page, Span, Table};
 use crate::sanitize::{sanitize_inline, sanitize_text};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub enum SegmentStyle {
     Heading(u8),
     Preformatted,
     Rule,
+    TableBorder,
+    TableHeader,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +335,10 @@ where
                     builder.push_hard_wrapped(&text, SegmentStyle::Normal, Some(target_index));
                 }
             }
+            Block::Table(table) => {
+                builder.layout_table(table);
+                builder.push_blank_line();
+            }
             Block::Rule => {
                 builder.lines.push(LaidOutLine {
                     segments: vec![Segment {
@@ -501,13 +508,7 @@ impl LayoutBuilder {
         }
     }
 
-    fn layout_inline(
-        &mut self,
-        spans: &[Span],
-        style: SegmentStyle,
-        first_prefix: &str,
-        cont_prefix: &str,
-    ) {
+    fn spans_to_tokens(&mut self, spans: &[Span]) -> Vec<Token> {
         let mut tokens = Vec::new();
         for span in spans {
             match span {
@@ -544,7 +545,28 @@ impl LayoutBuilder {
                 }
             }
         }
+        tokens
+    }
 
+    fn layout_inline(
+        &mut self,
+        spans: &[Span],
+        style: SegmentStyle,
+        first_prefix: &str,
+        cont_prefix: &str,
+    ) {
+        let tokens = self.spans_to_tokens(spans);
+        self.layout_tokens(tokens, style, first_prefix, style, cont_prefix);
+    }
+
+    fn layout_tokens(
+        &mut self,
+        tokens: Vec<Token>,
+        style: SegmentStyle,
+        first_prefix: &str,
+        prefix_style: SegmentStyle,
+        cont_prefix: &str,
+    ) {
         if tokens.is_empty() && first_prefix.is_empty() {
             return;
         }
@@ -556,7 +578,7 @@ impl LayoutBuilder {
         if !first_prefix.is_empty() {
             let prefix_w = first_prefix.width();
             if prefix_w < self.max_width {
-                push_segment(&mut cur_segments, first_prefix, None, style);
+                push_segment(&mut cur_segments, first_prefix, None, prefix_style);
                 cur_width = prefix_w;
             }
         }
@@ -663,6 +685,286 @@ impl LayoutBuilder {
         }
     }
 
+    fn layout_table(&mut self, table: &Table) {
+        let caption_tokens = table
+            .caption
+            .as_ref()
+            .map(|spans| self.spans_to_tokens(spans));
+
+        let mut prepared_rows: Vec<PreparedTableRow> = Vec::with_capacity(table.rows.len());
+        let mut num_cols = 0usize;
+
+        for row in &table.rows {
+            let mut cells = Vec::with_capacity(row.cells.len());
+            let mut col = 0usize;
+            for cell in &row.cells {
+                if col >= MAX_TABLE_COLS {
+                    break;
+                }
+                let colspan = cell.colspan.clamp(1, MAX_TABLE_COLS - col);
+                let tokens = self.spans_to_tokens(&cell.spans);
+                let natural_width = tokens_natural_width(&tokens);
+                cells.push(PreparedTableCell {
+                    tokens,
+                    is_header: cell.is_header,
+                    start_col: col,
+                    colspan,
+                    natural_width,
+                });
+                col += colspan;
+            }
+            if !cells.is_empty() {
+                num_cols = num_cols.max(col);
+                prepared_rows.push(PreparedTableRow {
+                    cells,
+                    is_header: row.is_header,
+                });
+            }
+        }
+
+        if let Some(cap) = caption_tokens
+            && !cap.is_empty()
+        {
+            self.layout_tokens(cap, SegmentStyle::TableHeader, "", SegmentStyle::TableHeader, "");
+        }
+
+        if prepared_rows.is_empty() || num_cols == 0 {
+            return;
+        }
+
+        // Pad short rows with trailing empty cells so every row covers `0..num_cols`.
+        for row in &mut prepared_rows {
+            let covered = row
+                .cells
+                .last()
+                .map_or(0, |c| c.start_col + c.colspan);
+            for c in covered..num_cols {
+                row.cells.push(PreparedTableCell {
+                    tokens: Vec::new(),
+                    is_header: false,
+                    start_col: c,
+                    colspan: 1,
+                    natural_width: 0,
+                });
+            }
+        }
+
+        if let Some(col_widths) = compute_column_widths(&prepared_rows, num_cols, self.max_width) {
+            self.render_table_grid(&prepared_rows, &col_widths);
+        } else {
+            self.render_table_vertical(prepared_rows, num_cols);
+        }
+    }
+
+    fn render_table_grid(&mut self, rows: &[PreparedTableRow], col_widths: &[usize]) {
+        let wrapped_rows: Vec<Vec<Vec<WrappedCellLine>>> = rows
+            .iter()
+            .map(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| {
+                        let end_col = cell.start_col + cell.colspan;
+                        let cell_w: usize = col_widths[cell.start_col..end_col].iter().sum::<usize>()
+                            + (cell.colspan - 1) * 3;
+                        let style = if cell.is_header {
+                            SegmentStyle::TableHeader
+                        } else {
+                            SegmentStyle::Normal
+                        };
+                        wrap_tokens_to_width(&cell.tokens, cell_w.max(1), style)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let row_heights: Vec<usize> = wrapped_rows
+            .iter()
+            .map(|cells| cells.iter().map(Vec::len).max().unwrap_or(1).max(1))
+            .collect();
+
+        // Top border.
+        self.push_table_border(col_widths, None, Some(&rows[0]));
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            if row_idx > 0 {
+                let prev = &rows[row_idx - 1];
+                let need_sep = prev.is_header
+                    || row.is_header
+                    || prev.has_colspan()
+                    || row.has_colspan()
+                    || row_heights[row_idx - 1] > 1
+                    || row_heights[row_idx] > 1;
+                if need_sep {
+                    self.push_table_border(col_widths, Some(prev), Some(row));
+                }
+            }
+
+            let height = row_heights[row_idx];
+            let cell_wraps = &wrapped_rows[row_idx];
+
+            for visual_line in 0..height {
+                let line_idx = self.lines.len();
+                let mut segments = Vec::new();
+                push_segment(&mut segments, "│ ", None, SegmentStyle::TableBorder);
+
+                for (cell_idx, cell) in row.cells.iter().enumerate() {
+                    if cell_idx > 0 {
+                        push_segment(&mut segments, " │ ", None, SegmentStyle::TableBorder);
+                    }
+                    let end_col = cell.start_col + cell.colspan;
+                    let cell_w: usize = col_widths[cell.start_col..end_col].iter().sum::<usize>()
+                        + (cell.colspan - 1) * 3;
+
+                    if let Some((cell_segs, used_w)) = cell_wraps[cell_idx].get(visual_line) {
+                        for seg in cell_segs {
+                            self.record_target_line(seg.target_index, line_idx);
+                            push_segment(&mut segments, &seg.text, seg.target_index, seg.style);
+                        }
+                        let pad = cell_w.saturating_sub(*used_w);
+                        if pad > 0 {
+                            push_segment(&mut segments, &" ".repeat(pad), None, SegmentStyle::Normal);
+                        }
+                    } else if cell_w > 0 {
+                        push_segment(&mut segments, &" ".repeat(cell_w), None, SegmentStyle::Normal);
+                    }
+                }
+
+                push_segment(&mut segments, " │", None, SegmentStyle::TableBorder);
+                self.lines.push(LaidOutLine {
+                    segments,
+                    break_from_prev: LineBreakKind::Hard,
+                });
+            }
+        }
+
+        // Bottom border.
+        self.push_table_border(col_widths, rows.last(), None);
+    }
+
+    fn push_table_border(
+        &mut self,
+        col_widths: &[usize],
+        above: Option<&PreparedTableRow>,
+        below: Option<&PreparedTableRow>,
+    ) {
+        let (left, right) = match (above, below) {
+            (None, Some(_)) => ('┌', '┐'),
+            (Some(_), Some(_)) => ('├', '┤'),
+            (Some(_), None) => ('└', '┘'),
+            (None, None) => ('─', '─'),
+        };
+
+        let mut border = String::new();
+        border.push(left);
+        for (c, &w) in col_widths.iter().enumerate() {
+            for _ in 0..(w + 2) {
+                border.push('─');
+            }
+            if c + 1 < col_widths.len() {
+                let boundary = c + 1;
+                let up = above.is_some_and(|r| r.has_split_at(boundary));
+                let down = below.is_some_and(|r| r.has_split_at(boundary));
+                let join = match (up, down) {
+                    (true, true) => '┼',
+                    (true, false) => '┴',
+                    (false, true) => '┬',
+                    (false, false) => '─',
+                };
+                border.push(join);
+            }
+        }
+        border.push(right);
+
+        self.lines.push(LaidOutLine {
+            segments: vec![Segment {
+                text: border,
+                target_index: None,
+                style: SegmentStyle::TableBorder,
+            }],
+            break_from_prev: LineBreakKind::Hard,
+        });
+    }
+
+    fn render_table_vertical(&mut self, rows: Vec<PreparedTableRow>, num_cols: usize) {
+        // Use row 0 as field labels when it is a plain 1-col-per-cell header row without targets.
+        let use_first_as_headers = rows.len() > 1
+            && rows[0].is_header
+            && rows[0].cells.len() == num_cols
+            && rows[0].cells.iter().all(|c| c.colspan == 1)
+            && rows[0]
+                .cells
+                .iter()
+                .all(|c| c.tokens.iter().all(|t| t.target_index.is_none()));
+
+        let header_labels: Vec<String> = if use_first_as_headers {
+            rows[0]
+                .cells
+                .iter()
+                .map(|c| tokens_plain_text(&c.tokens))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let rule_len = self.max_width.min(40);
+        let push_rule = |lines: &mut Vec<LaidOutLine>| {
+            lines.push(LaidOutLine {
+                segments: vec![Segment {
+                    text: "─".repeat(rule_len),
+                    target_index: None,
+                    style: SegmentStyle::TableBorder,
+                }],
+                break_from_prev: LineBreakKind::Hard,
+            });
+        };
+
+        push_rule(&mut self.lines);
+        let start_row = usize::from(use_first_as_headers);
+
+        for row in rows.into_iter().skip(start_row) {
+            let mut emitted_any = false;
+            for cell in row.cells {
+                if cell.tokens.is_empty() {
+                    continue;
+                }
+                emitted_any = true;
+                let style = if cell.is_header {
+                    SegmentStyle::TableHeader
+                } else {
+                    SegmentStyle::Normal
+                };
+                let label = if !cell.is_header && cell.colspan == 1 {
+                    header_labels
+                        .get(cell.start_col)
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+
+                if let Some(lbl) = label {
+                    let prefix = format!("{lbl}: ");
+                    if prefix.width() + 4 <= self.max_width {
+                        self.layout_tokens(
+                            cell.tokens,
+                            style,
+                            &prefix,
+                            SegmentStyle::TableHeader,
+                            "  ",
+                        );
+                    } else {
+                        self.push_hard_wrapped(&prefix, SegmentStyle::TableHeader, None);
+                        self.layout_tokens(cell.tokens, style, "  ", style, "  ");
+                    }
+                } else {
+                    self.layout_tokens(cell.tokens, style, "", style, "  ");
+                }
+            }
+            if emitted_any {
+                push_rule(&mut self.lines);
+            }
+        }
+    }
+
     fn push_hard_wrapped(
         &mut self,
         text: &str,
@@ -764,6 +1066,236 @@ fn push_segment(
         target_index,
         style,
     });
+}
+
+struct PreparedTableCell {
+    tokens: Vec<Token>,
+    is_header: bool,
+    start_col: usize,
+    colspan: usize,
+    natural_width: usize,
+}
+
+struct PreparedTableRow {
+    cells: Vec<PreparedTableCell>,
+    is_header: bool,
+}
+
+impl PreparedTableRow {
+    fn has_colspan(&self) -> bool {
+        self.cells.iter().any(|c| c.colspan > 1)
+    }
+
+    fn has_split_at(&self, boundary: usize) -> bool {
+        self.cells.iter().any(|c| c.start_col == boundary)
+    }
+}
+
+fn tokens_natural_width(tokens: &[Token]) -> usize {
+    let mut width = 0usize;
+    let mut pending_space = false;
+    for token in tokens {
+        if token.is_space {
+            if width > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            width += 1;
+            pending_space = false;
+        }
+        width += token.text.width();
+    }
+    width
+}
+
+fn tokens_plain_text(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for token in tokens {
+        if token.is_space {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push_str(&token.text);
+    }
+    out
+}
+
+/// Computes column widths that fit inside `max_width` (including Unicode box borders),
+/// or returns `None` when the table is too wide for a readable horizontal grid.
+fn compute_column_widths(
+    rows: &[PreparedTableRow],
+    num_cols: usize,
+    max_width: usize,
+) -> Option<Vec<usize>> {
+    const MIN_READABLE_COL_CAP: usize = 6;
+
+    // Overhead: "│ " (2) + " │ " * (n - 1) + " │" (2) = 3 * n + 1.
+    let overhead = num_cols.checked_mul(3)?.checked_add(1)?;
+    if overhead >= max_width {
+        return None;
+    }
+    let avail = max_width - overhead;
+
+    let mut col_nat = vec![0usize; num_cols];
+    // Pass 1: single-column cells determine base natural widths.
+    for row in rows {
+        for cell in &row.cells {
+            if cell.colspan == 1 && cell.start_col < num_cols {
+                col_nat[cell.start_col] = col_nat[cell.start_col].max(cell.natural_width);
+            }
+        }
+    }
+    // Pass 2: multi-column cells expand spanned columns only when wider than combined width.
+    for row in rows {
+        for cell in &row.cells {
+            if cell.colspan > 1 && cell.start_col + cell.colspan <= num_cols {
+                let end = cell.start_col + cell.colspan;
+                let span_w: usize =
+                    col_nat[cell.start_col..end].iter().sum::<usize>() + (cell.colspan - 1) * 3;
+                if cell.natural_width > span_w {
+                    let deficit = cell.natural_width - span_w;
+                    let each = deficit / cell.colspan;
+                    let rem = deficit % cell.colspan;
+                    for (offset, w) in col_nat[cell.start_col..end].iter_mut().enumerate() {
+                        *w += each + usize::from(offset < rem);
+                    }
+                }
+            }
+        }
+    }
+    for w in &mut col_nat {
+        *w = (*w).max(1);
+    }
+
+    let col_min: Vec<usize> = col_nat
+        .iter()
+        .map(|&w| w.clamp(1, MIN_READABLE_COL_CAP))
+        .collect();
+    let total_min: usize = col_min.iter().sum();
+    if total_min > avail {
+        return None;
+    }
+
+    let total_nat: usize = col_nat.iter().sum();
+    if total_nat <= avail {
+        return Some(col_nat);
+    }
+
+    let mut widths = col_min;
+    let extra = avail - total_min;
+    let wants: Vec<usize> = col_nat
+        .iter()
+        .zip(widths.iter())
+        .map(|(&n, &m)| n.saturating_sub(m))
+        .collect();
+    let total_want: usize = wants.iter().sum();
+
+    if total_want > 0 {
+        let mut assigned = 0usize;
+        for (c, &want) in wants.iter().enumerate() {
+            let share = ((extra as u128 * want as u128) / total_want as u128) as usize;
+            let add = share.min(want);
+            widths[c] += add;
+            assigned += add;
+        }
+        let mut rem = extra.saturating_sub(assigned);
+        let mut order: Vec<usize> = (0..num_cols).collect();
+        order.sort_by(|&a, &b| {
+            let rem_a = col_nat[a].saturating_sub(widths[a]);
+            let rem_b = col_nat[b].saturating_sub(widths[b]);
+            rem_b.cmp(&rem_a).then_with(|| a.cmp(&b))
+        });
+        for c in order {
+            if rem == 0 {
+                break;
+            }
+            if widths[c] < col_nat[c] {
+                widths[c] += 1;
+                rem -= 1;
+            }
+        }
+    }
+
+    Some(widths)
+}
+
+type WrappedCellLine = (Vec<Segment>, usize);
+
+fn wrap_tokens_to_width(
+    tokens: &[Token],
+    max_w: usize,
+    style: SegmentStyle,
+) -> Vec<WrappedCellLine> {
+    let mut lines: Vec<(Vec<Segment>, usize)> = Vec::new();
+    let mut cur_segs: Vec<Segment> = Vec::new();
+    let mut cur_w = 0usize;
+    let mut pending_space: Option<Option<usize>> = None;
+
+    for token in tokens {
+        if token.is_space {
+            if cur_w > 0 && pending_space.is_none() {
+                pending_space = Some(token.target_index);
+            }
+            continue;
+        }
+
+        let word_w = token.text.width();
+        let space_w = usize::from(pending_space.is_some());
+
+        if cur_w + space_w + word_w <= max_w {
+            if let Some(space_target) = pending_space.take() {
+                push_segment(&mut cur_segs, " ", space_target, style);
+                cur_w += 1;
+            }
+            push_segment(&mut cur_segs, &token.text, token.target_index, style);
+            cur_w += word_w;
+            continue;
+        }
+
+        if cur_w > 0 {
+            pending_space = None;
+            lines.push((std::mem::take(&mut cur_segs), cur_w));
+            cur_w = 0;
+        } else {
+            pending_space = None;
+        }
+
+        if word_w <= max_w {
+            push_segment(&mut cur_segs, &token.text, token.target_index, style);
+            cur_w = word_w;
+        } else {
+            for ch in token.text.chars() {
+                let ch_w = ch.width().unwrap_or(0);
+                if cur_w + ch_w > max_w && cur_w > 0 {
+                    lines.push((std::mem::take(&mut cur_segs), cur_w));
+                    cur_w = 0;
+                }
+                let mut buf = [0u8; 4];
+                push_segment(
+                    &mut cur_segs,
+                    ch.encode_utf8(&mut buf),
+                    token.target_index,
+                    style,
+                );
+                cur_w += ch_w;
+            }
+        }
+    }
+
+    if !cur_segs.is_empty() {
+        lines.push((cur_segs, cur_w));
+    }
+
+    lines
 }
 
 #[cfg(test)]
@@ -1059,5 +1591,180 @@ mod tests {
         assert_eq!(layout.target_at(5, 12), None);
         // Click on the caption line below also hits target 0.
         assert_eq!(layout.target_at(6, 2), Some(0));
+    }
+
+    #[test]
+    fn lays_out_table_grid_with_alignment_colspan_wrapping_wide_chars_and_links() {
+        use crate::engine::{Table, TableCell, TableRow};
+
+        let link_url = Url::parse("https://example.com/polska").unwrap();
+        let page = Page {
+            url: Url::parse("https://example.com/").unwrap(),
+            title: "Tabela".to_string(),
+            blocks: vec![Block::Table(Table {
+                caption: Some(vec![Span::Text("Zażółć 漢字".to_string())]),
+                rows: vec![
+                    TableRow {
+                        is_header: true,
+                        cells: vec![TableCell {
+                            spans: vec![Span::Text("Nagłówek zbiorczy".to_string())],
+                            is_header: true,
+                            colspan: 2,
+                        }],
+                    },
+                    TableRow {
+                        is_header: true,
+                        cells: vec![
+                            TableCell {
+                                spans: vec![Span::Text("Kraj".to_string())],
+                                is_header: true,
+                                colspan: 1,
+                            },
+                            TableCell {
+                                spans: vec![Span::Text("Opis".to_string())],
+                                is_header: true,
+                                colspan: 1,
+                            },
+                        ],
+                    },
+                    TableRow {
+                        is_header: false,
+                        cells: vec![
+                            TableCell {
+                                spans: vec![Span::Link {
+                                    text: "Polska".to_string(),
+                                    url: link_url.clone(),
+                                }],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                            TableCell {
+                                spans: vec![Span::Text("Długi opis z zawijaniem wierszy 漢字".to_string())],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                        ],
+                    },
+                ],
+            })],
+            reader_blocks: None,
+            forms: Vec::new(),
+            snapshot_id: None,
+        };
+
+        let layout = layout_page(&page, 36);
+        let texts: Vec<String> = layout.lines.iter().map(line_text).collect();
+
+        // Every line must fit within terminal width 36.
+        for line in &texts {
+            assert!(
+                line.width() <= 36,
+                "line exceeds width 36 ({}): {line:?}",
+                line.width()
+            );
+        }
+        // Caption and box-drawing borders present, including colspan T-junction.
+        assert_eq!(texts[0], "Zażółć 漢字");
+        assert!(texts[1].starts_with('┌') && texts[1].ends_with('┐'));
+        assert!(texts.iter().any(|l| l.contains('┬')));
+        assert!(texts.iter().any(|l| l.contains('┼')));
+        assert!(texts.last().unwrap().starts_with('└') && texts.last().unwrap().ends_with('┘'));
+
+        // Link in cell is registered with valid line, works with mouse target_at and search.
+        assert_eq!(layout.targets.len(), 1);
+        let target = &layout.targets[0];
+        assert_eq!(target.number, 1);
+        assert_eq!(target.url, link_url);
+        assert_ne!(target.line, usize::MAX);
+        assert!(texts[target.line].contains("Polska"));
+        assert!(
+            texts[target.line].contains("[1]")
+                || texts.get(target.line + 1).is_some_and(|l| l.contains("[1]"))
+        );
+        assert_eq!(layout.target_at(target.line, 2), Some(0));
+        assert_eq!(layout.target_at(target.line, 0), None); // border char
+
+        let matches = find_matches(&layout, "polska");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].first_line, target.line);
+    }
+
+    #[test]
+    fn falls_back_to_vertical_table_layout_when_too_narrow_and_preserves_links() {
+        use crate::engine::{Table, TableCell, TableRow};
+
+        let url = Url::parse("https://example.com/item").unwrap();
+        let page = Page {
+            url: Url::parse("https://example.com/").unwrap(),
+            title: "Wąska".to_string(),
+            blocks: vec![Block::Table(Table {
+                caption: None,
+                rows: vec![
+                    TableRow {
+                        is_header: true,
+                        cells: (1..=6)
+                            .map(|i| TableCell {
+                                spans: vec![Span::Text(format!("Kolumna{i}"))],
+                                is_header: true,
+                                colspan: 1,
+                            })
+                            .collect(),
+                    },
+                    TableRow {
+                        is_header: false,
+                        cells: vec![
+                            TableCell {
+                                spans: vec![Span::Link {
+                                    text: "Pozycja".to_string(),
+                                    url: url.clone(),
+                                }],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                            TableCell {
+                                spans: vec![Span::Text("Wartość2".to_string())],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                            TableCell {
+                                spans: vec![Span::Text("Wartość3".to_string())],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                            TableCell {
+                                spans: vec![Span::Text("Wartość4".to_string())],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                            TableCell {
+                                spans: vec![Span::Text("Wartość5".to_string())],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                            TableCell {
+                                spans: vec![Span::Text("Wartość6".to_string())],
+                                is_header: false,
+                                colspan: 1,
+                            },
+                        ],
+                    },
+                ],
+            })],
+            reader_blocks: None,
+            forms: Vec::new(),
+            snapshot_id: None,
+        };
+
+        // 6 columns cannot fit cleanly in 30 columns -> vertical card layout.
+        let layout = layout_page(&page, 30);
+        let texts: Vec<String> = layout.lines.iter().map(line_text).collect();
+        for line in &texts {
+            assert!(line.width() <= 30, "vertical line too wide: {line:?}");
+        }
+        assert!(texts.iter().all(|l| !l.contains('┌')));
+        assert!(texts.iter().any(|l| l.contains("Kolumna1: Pozycja [1]")));
+        assert!(texts.iter().any(|l| l.contains("Kolumna6: Wartość6")));
+        assert_eq!(layout.targets.len(), 1);
+        assert_ne!(layout.targets[0].line, usize::MAX);
     }
 }

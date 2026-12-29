@@ -79,6 +79,26 @@ pub struct FormRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCell {
+    pub spans: Vec<Span>,
+    pub is_header: bool,
+    pub colspan: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRow {
+    pub cells: Vec<TableCell>,
+    /// True when the row is inside `<thead>` or every non-empty cell in the row is a `<th>`.
+    pub is_header: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub caption: Option<Vec<Span>>,
+    pub rows: Vec<TableRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Heading {
         level: u8,
@@ -99,6 +119,7 @@ pub enum Block {
         form: usize,
         field: usize,
     },
+    Table(Table),
     Rule,
 }
 

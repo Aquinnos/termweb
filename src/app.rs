@@ -2681,11 +2681,9 @@ impl App {
                 }
             }
             KeyCode::Delete => {
-                if self.address_cursor < char_len {
-                    let byte_idx = char_to_byte_idx(&self.address_input, self.address_cursor);
-                    self.address_input.remove(byte_idx);
-                    self.update_address_suggestions();
-                }
+                self.address_input.clear();
+                self.address_cursor = 0;
+                self.update_address_suggestions();
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.address_input.clear();
@@ -2821,10 +2819,8 @@ fn edit_line_key(buf: &mut String, cursor: &mut usize, key: KeyEvent) {
             }
         }
         KeyCode::Delete => {
-            if *cursor < char_len {
-                let byte_idx = char_to_byte_idx(buf, *cursor);
-                buf.remove(byte_idx);
-            }
+            buf.clear();
+            *cursor = 0;
         }
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             buf.clear();
@@ -2887,6 +2883,7 @@ fn build_help_page() -> Page {
     let items = [
         ("g /", "Edycja adresu, zapytania lub :yt <fraza> (Tab uzupełnia z historii i zakładek)"),
         ("f / Ctrl+F", "Szukanie tekstu na stronie (n/N kolejne/poprzednie, Esc kończy)"),
+        ("Delete / Ctrl+U", "Wyczyść całe pole w pasku adresu, edycji pola formularza i szukaniu"),
         ("r", "Przełącz tryb samej treści"),
         ("i", "Włącz / wyłącz obrazki w treści strony"),
         ("m", "Włącz / wyłącz przechwytywanie myszy (zaznaczanie tekstu)"),
@@ -3104,26 +3101,32 @@ mod tests {
         assert_eq!(app.address_input, "aśXćd");
         assert_eq!(app.address_cursor, 3);
 
-        // Delete removes 'ć' at cursor.
-        app.handle_key(key(KeyCode::Delete));
-        assert_eq!(app.address_input, "aśXd");
-        assert_eq!(app.address_cursor, 3);
-
         // Backspace removes 'X' before cursor.
         app.handle_key(key(KeyCode::Backspace));
-        assert_eq!(app.address_input, "aśd");
+        assert_eq!(app.address_input, "aśćd");
         assert_eq!(app.address_cursor, 2);
 
         // Home / End and Ctrl+A / Ctrl+E.
         app.handle_key(key(KeyCode::Home));
         assert_eq!(app.address_cursor, 0);
         app.handle_key(key(KeyCode::Char('0')));
-        assert_eq!(app.address_input, "0aśd");
+        assert_eq!(app.address_input, "0aśćd");
 
         app.handle_key(ctrl_key('e'));
-        assert_eq!(app.address_cursor, 4);
+        assert_eq!(app.address_cursor, 5);
         app.handle_key(ctrl_key('a'));
         assert_eq!(app.address_cursor, 0);
+
+        // Delete clears the entire field from any cursor position.
+        app.handle_key(key(KeyCode::Right));
+        app.handle_key(key(KeyCode::Delete));
+        assert!(app.address_input.is_empty());
+        assert_eq!(app.address_cursor, 0);
+
+        // Ctrl+U also clears the entire field.
+        for c in "https://example.com".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
         app.handle_key(ctrl_key('u'));
         assert!(app.address_input.is_empty());
         assert_eq!(app.address_cursor, 0);
@@ -4443,5 +4446,79 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(*js_engine.closed_tabs.lock().unwrap(), vec![second_tab_id]);
+    }
+
+    #[test]
+    fn delete_and_ctrl_u_clear_field_editing_and_search_and_appear_in_help() {
+        use crate::engine::{Field, FieldKind, Form, FormEnctype, FormMethod};
+
+        let mut app = App::new(Arc::new(DummyEngine));
+        let page = Page {
+            url: Url::parse("https://example.com/").unwrap(),
+            title: "Test".to_string(),
+            blocks: vec![
+                Block::Paragraph(vec![Span::Text("Przykładowy tekst".to_string())]),
+                Block::Field { form: 0, field: 0 },
+            ],
+            reader_blocks: None,
+            forms: vec![Form {
+                method: FormMethod::Get,
+                action: Url::parse("https://example.com/s").unwrap(),
+                enctype: FormEnctype::UrlEncoded,
+                is_implicit: false,
+                fields: vec![Field {
+                    name: "q".into(),
+                    label: "Szukaj".into(),
+                    value: "stara wartość".into(),
+                    kind: FieldKind::Text,
+                    disabled: false,
+                    dom_id: None,
+                    password_len: None,
+                }],
+            }],
+            snapshot_id: None,
+        };
+        app.tab_mut().push_history_page(page);
+        app.ensure_layout(60);
+
+        // Open form field for editing and clear with Delete.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::EditingField);
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Delete));
+        let edit = app.field_edit.as_ref().unwrap();
+        assert!(edit.value.is_empty());
+        assert_eq!(edit.cursor, 0);
+
+        // Type again and clear with Ctrl+U.
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(ctrl_key('u'));
+        let edit = app.field_edit.as_ref().unwrap();
+        assert!(edit.value.is_empty());
+        assert_eq!(edit.cursor, 0);
+        app.handle_key(key(KeyCode::Esc));
+
+        // Open in-page search and clear with Delete, then Ctrl+U.
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.mode, Mode::Searching);
+        for c in "tekst".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Delete));
+        assert!(app.search_input.is_empty());
+        assert_eq!(app.search_cursor, 0);
+
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(ctrl_key('u'));
+        assert!(app.search_input.is_empty());
+        assert_eq!(app.search_cursor, 0);
+        app.handle_key(key(KeyCode::Esc));
+
+        // Help page documents Delete / Ctrl+U.
+        app.handle_key(key(KeyCode::Char('?')));
+        let help_text = format!("{:?}", app.current_page().unwrap().blocks);
+        assert!(help_text.contains("Delete / Ctrl+U"));
     }
 }
