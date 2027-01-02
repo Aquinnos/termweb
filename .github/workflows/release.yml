@@ -87,5 +87,6 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             dist/termweb-*.tar.gz \
             dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "termweb ${GITHUB_REF_NAME}" \
             --generate-notes
