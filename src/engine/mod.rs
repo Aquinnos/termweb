@@ -263,8 +263,6 @@ pub enum EngineError {
     FirefoxPasswordInput,
     JsInteractionUnsupported,
     Form(FormError),
-    #[allow(dead_code)] // Reserved for engine-specific parse errors.
-    Parse(String),
 }
 
 impl EngineError {
@@ -327,12 +325,6 @@ impl EngineError {
             (Language::En, EngineError::Form(err)) => format!("Form: {}", err.localized(lang)),
             (Language::Pl, EngineError::Form(err)) => {
                 format!("Formularz: {}", err.localized(lang))
-            }
-            (Language::En, EngineError::Parse(msg)) => {
-                format!("Page parse error: {}", sanitize_inline(msg))
-            }
-            (Language::Pl, EngineError::Parse(msg)) => {
-                format!("Błąd parsowania strony: {}", sanitize_inline(msg))
             }
         }
     }

@@ -3,6 +3,11 @@ name = "termweb"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+description = "A terminal web browser with static HTML rendering, optional headless Firefox JS mode, inline images, and YouTube playback via mpv"
+repository = "https://github.com/Aquinnos/termweb"
+readme = "README.md"
+keywords = ["browser", "terminal", "tui", "ratatui", "web"]
+categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
 ratatui = "0.30"
